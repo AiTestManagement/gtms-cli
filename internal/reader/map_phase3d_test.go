@@ -351,7 +351,9 @@ requirement: REQ-MAN
 	assert.Equal(t, "manual", recorded.AutomateStatus)
 	assert.Equal(t, "pass", recorded.LastResult)
 	assert.Equal(t, "complete", recorded.ExecuteStatus)
-	assert.Equal(t, "recorded", recorded.ManualCoverage)
+	// ENH-253 (Decision 1/4): a manual result typed into the file with no matching
+	// execution record is "filled". The frameworks[] outcome above is unchanged.
+	assert.Equal(t, "filled", recorded.ManualCoverage)
 
 	prepared := byID["tc-fff2222"]
 	assert.False(t, prepared.Wired)

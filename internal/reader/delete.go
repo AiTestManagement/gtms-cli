@@ -7,13 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 	"github.com/aitestmanagement/gtms-cli/internal/result"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
 	"github.com/aitestmanagement/gtms-cli/internal/wiring"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // PathSafetyError is a type alias for pathsafe.PathSafetyError, preserving
@@ -381,7 +380,7 @@ func parseRecordArtefactFields(path string) (*recordArtefactFields, error) {
 		}
 	}
 	var fields recordArtefactFields
-	if err := yaml.Unmarshal([]byte(content), &fields); err != nil {
+	if err := yamldecode.Unmarshal([]byte(content), &fields); err != nil {
 		return nil, err
 	}
 	return &fields, nil

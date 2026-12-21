@@ -79,7 +79,7 @@ func TestScopedTriage_PrefixCollisionIsNotAttributedToShorterID(t *testing.T) {
 		byTC, err := activeTriageByTC(root, []string{tcLong})
 		require.NoError(t, err)
 		require.NotNil(t, byTC[tcLong], "the owning test case must still find its record")
-		assert.Equal(t, "environment", byTC[tcLong]["bats"].Value)
+		assert.Equal(t, "environment", byTC[tcLong]["bats"][0].Value)
 	})
 }
 
@@ -92,7 +92,7 @@ func TestScopedTriage_BothIDsClassifiedDifferently(t *testing.T) {
 		byTC, err := activeTriageByTC(root, []string{tcShort})
 		require.NoError(t, err)
 		require.NotNil(t, byTC[tcShort])
-		assert.Equal(t, "app-wrong", byTC[tcShort]["bats"].Value,
+		assert.Equal(t, "app-wrong", byTC[tcShort]["bats"][0].Value,
 			"the shorter ID must keep its OWN value, not inherit the sibling's")
 		assert.Nil(t, byTC[tcLong], "the out-of-scope test case must not appear")
 	})
@@ -102,8 +102,8 @@ func TestScopedTriage_BothIDsClassifiedDifferently(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, byTC[tcShort])
 		require.NotNil(t, byTC[tcLong])
-		assert.Equal(t, "app-wrong", byTC[tcShort]["bats"].Value)
-		assert.Equal(t, "environment", byTC[tcLong]["bats"].Value,
+		assert.Equal(t, "app-wrong", byTC[tcShort]["bats"][0].Value)
+		assert.Equal(t, "environment", byTC[tcLong]["bats"][0].Value,
 			"each record must land on the test case its body names")
 	})
 }
@@ -119,7 +119,7 @@ func TestScopedTriage_MalformedOutOfScopeDoesNotPoisonFolder(t *testing.T) {
 	require.NoError(t, err,
 		"a malformed record outside the requested scope must not fail a scoped query")
 	require.NotNil(t, byTC["tc-bbbb2222"])
-	assert.Equal(t, "environment", byTC["tc-bbbb2222"]["bats"].Value)
+	assert.Equal(t, "environment", byTC["tc-bbbb2222"]["bats"][0].Value)
 }
 
 func TestScopedTriage_MalformedInScopeFailsAndNamesPath(t *testing.T) {

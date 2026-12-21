@@ -220,11 +220,37 @@ func TestBuiltinExecute_RecordsVerdict(t *testing.T) {
 		ResultTemplate:     resultFilePath,
 	}
 
-	result, err := BuiltinExecute(ctx)
+	result, err := BuiltinExecute(ctx, "manual-execute")
 	require.NoError(t, err)
 	assert.Equal(t, 0, result.ExitCode)
-	assert.Contains(t, result.Stdout, "tc-aabbccdd -> pass")
+	assert.Contains(t, result.Stdout, "Manual execute recorded: tc-aabbccdd -> pass")
 	assert.Empty(t, result.Stderr) // no drift
+}
+
+// TestBuiltinExecute_AgentVerb proves ENH-274 AC10/AC11: agent-execute stores
+// "Agent execute recorded" while manual-execute keeps "Manual execute recorded".
+// The two names share this code, so the verb is the only difference.
+func TestBuiltinExecute_AgentVerb(t *testing.T) {
+	dir := t.TempDir()
+	resultFilePath := filepath.Join(dir, "result.yaml")
+	require.NoError(t, os.WriteFile(resultFilePath, []byte("test_case_id: tc-aabbccdd\ntest_case_hash: abcdef0123456789\nresult: fail\n"), 0644))
+
+	ctx := &AdapterContext{
+		ResultValue:        "fail",
+		TestCase:           "tc-aabbccdd",
+		TestCaseHash:       "abcdef0123456789",
+		ResultTestCaseHash: "abcdef0123456789",
+		ResultTemplate:     resultFilePath,
+	}
+
+	agentResult, err := BuiltinExecute(ctx, "agent-execute")
+	require.NoError(t, err)
+	assert.Equal(t, "Agent execute recorded: tc-aabbccdd -> fail", agentResult.Stdout)
+	assert.NotContains(t, agentResult.Stdout, "Manual execute")
+
+	manualResult, err := BuiltinExecute(ctx, "manual-execute")
+	require.NoError(t, err)
+	assert.Equal(t, "Manual execute recorded: tc-aabbccdd -> fail", manualResult.Stdout)
 }
 
 func TestBuiltinExecute_DetectsDrift(t *testing.T) {
@@ -241,7 +267,7 @@ func TestBuiltinExecute_DetectsDrift(t *testing.T) {
 		ResultTemplate:     resultFilePath,
 	}
 
-	result, err := BuiltinExecute(ctx)
+	result, err := BuiltinExecute(ctx, "manual-execute")
 	require.NoError(t, err)
 	assert.Equal(t, 0, result.ExitCode)
 	assert.Contains(t, result.Stderr, "drift")

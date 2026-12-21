@@ -35,7 +35,8 @@ STEP 2 -- INITIALISE (skip if gtms.config already exists)
   If your framework is not listed, start from the closest preset and adapt.
 
   Already initialised? Orient with gtms status (per-folder pipeline rollup)
-  and gtms gaps (what is missing at each stage).
+  and gtms gaps (what is missing at each stage); read one test case spec
+  with gtms show <tc-id>.
 
 STEP 3 -- INSTALL THE STARTER SKILLS
 
@@ -48,6 +49,11 @@ STEP 3 -- INSTALL THE STARTER SKILLS
   Another skill, gtms-okf-index, is a repository navigation skill, not a
   pipeline stage: it builds and refreshes the OKF index.md files under the
   test-cases tree so cases are browsable.
+
+  A further skill, gtms-compare, builds a page that shows two sets of results
+  side by side -- two runs, or one set measured against another -- each pair
+  labelled, with the evidence behind the results that stand out and who ran
+  each side. It is not a pipeline skill.
 
 STEP 4 -- RUN ONE TEST CASE THROUGH THE PIPELINE
 

@@ -76,9 +76,9 @@ func TestSourceShape_ValidateDecidesOnRawPath(t *testing.T) {
 
 	validate := findFunc(file, "validate")
 	require.NotNil(t, validate, "record.go must declare validate")
-	assert.Equal(t, []string{"path", "displayPath"}, paramNames(validate),
-		"validate must receive the raw path AND a display path, in that order: "+
-			"it decides on the raw one and renders the other")
+	assert.Equal(t, []string{"path", "displayPath", "expectedRun"}, paramNames(validate),
+		"validate must receive the raw path, a display path, and the expected run (ENH-257), "+
+			"in that order: it decides identity on the raw path and renders the display one")
 
 	// The identity comparison must read filepath.Base(path) -- never displayPath.
 	var sawRawBase bool
@@ -154,10 +154,15 @@ func TestSourceShape_EnumeratorsDoNotSkipDirectories(t *testing.T) {
 // It is deliberately three-site. The reader-side probes had the identical
 // collapse and no structural guard at all.
 func TestSourceShape_LstatSitesDistinguishAbsentFromUninspectable(t *testing.T) {
+	// ENH-257: selectTriageRecordPath no longer probes a single path with Lstat --
+	// it enumerates the store (ListForTC) and refuses a non-regular entry via Read's
+	// type gate -- so it is no longer an Lstat-overwrite site. classifyTriageForRun
+	// is the new by-run overwrite probe and takes its place; the write-side probes
+	// (Write, ClassifyTriage, classifyTriageForRun) must all discriminate ErrNotExist.
 	for _, tc := range []struct{ file, fn string }{
 		{"record.go", "Write"},
 		{"../reader/triage.go", "ClassifyTriage"},
-		{"../reader/triage.go", "selectTriageRecordPath"},
+		{"../reader/triage.go", "classifyTriageForRun"},
 	} {
 		fset := token.NewFileSet()
 		src, err := parser.ParseFile(fset, tc.file, nil, parser.ParseComments)

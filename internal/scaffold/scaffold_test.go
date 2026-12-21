@@ -12,6 +12,7 @@ import (
 	"github.com/aitestmanagement/gtms-cli/internal/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func skipIfShort(t *testing.T) {
@@ -345,23 +346,46 @@ func TestInitForceOverwritesConfig(t *testing.T) {
 	err := os.WriteFile(filepath.Join(dir, "gtms.config"), []byte(existingConfig), 0o644)
 	require.NoError(t, err)
 
-	// Init with --force should succeed
+	// ENH-238 OD8: init --force merges and keeps the user's project.name/repo unless
+	// --name/--repo are given. With explicit overrides, those values change.
+	newName := "New Project"
+	newRepo := "new/repo"
 	result, err := Init(Options{
-		ProjectRoot: dir,
-		Name:        "New Project",
-		Repo:        "new/repo",
-		Preset:      PresetBats,
-		Force:       true,
+		ProjectRoot:  dir,
+		Name:         "New Project",
+		Repo:         "new/repo",
+		Preset:       PresetBats,
+		Force:        true,
+		NameOverride: &newName,
+		RepoOverride: &newRepo,
 	})
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
-	// Config should be overwritten
+	// The overridden name/repo are applied; the old values are gone.
 	content, err := os.ReadFile(filepath.Join(dir, "gtms.config"))
 	require.NoError(t, err)
 	assert.Contains(t, string(content), "New Project")
 	assert.NotContains(t, string(content), "Old")
+}
+
+// TestInitForceKeepsUserProjectWithoutOverride covers ENH-238 OD8/AC12: without
+// --name/--repo, a --force merge keeps the user's project.name and project.repo.
+func TestInitForceKeepsUserProjectWithoutOverride(t *testing.T) {
+	skipIfShort(t)
+	dir := initGitRepo(t)
+	existingConfig := "project:\n  name: Keep Me\n  repo: keep/me\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gtms.config"), []byte(existingConfig), 0o644))
+
+	_, err := Init(Options{ProjectRoot: dir, Name: "ignored", Repo: "ignored/repo", Preset: PresetManual, Force: true})
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(filepath.Join(dir, "gtms.config"))
+	require.NoError(t, err)
+	assert.Contains(t, string(content), "Keep Me")
+	assert.Contains(t, string(content), "keep/me")
+	assert.NotContains(t, string(content), "ignored")
 }
 
 func TestInitFailsIfConfigExistsWithoutForce(t *testing.T) {
@@ -1344,9 +1368,10 @@ func TestIntegrationPlaywrightFullInit(t *testing.T) {
 	// + 1 manual-prime-script + 1 agent-prime-script
 	// + 1 manual-execute-script + 1 agent-execute-script + 1 tasks-readme
 	// + 1 vscode-settings + 1 vscode-extensions + 1 vscode-snippets + 1 guidance
-	// + 7 starter skills (6 SKILL.md + 1 README.md) = 29 (ENH-232 adds gtms-okf-index)
-	assert.Equal(t, 29, len(result.FilesCreated),
-		"playwright preset should create 29 files; got: %v", result.FilesCreated)
+	// + 8 starter skills (7 SKILL.md + 1 README.md) = 30 (ENH-232 adds gtms-okf-index;
+	//   ENH-245 adds gtms-compare)
+	assert.Equal(t, 30, len(result.FilesCreated),
+		"playwright preset should create 30 files; got: %v", result.FilesCreated)
 }
 
 func TestInitCreatesGuidanceYAML(t *testing.T) {
@@ -1418,7 +1443,7 @@ func TestDemoSeedFreshProject(t *testing.T) {
 	require.NoError(t, err)
 
 	// Seed demo data
-	result, err := DemoSeed(dir, false)
+	result, err := DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
@@ -1452,7 +1477,7 @@ func TestDemoSeedConfigValidation(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	// Config must pass validation after demo merge
@@ -1499,7 +1524,7 @@ func TestDemoSeedExistingProjectPreservesAdapters(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	cfg, err := config.LoadFromFile(filepath.Join(dir, "gtms.config"))
@@ -1532,7 +1557,7 @@ func TestDemoSeedCreatesBackups(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	// Backup of config should exist
@@ -1555,7 +1580,7 @@ func TestDemoSeedGuidanceUpdated(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	// Read guidance.yaml and check init key was updated
@@ -1578,7 +1603,7 @@ func TestDemoAdapterScriptsHaveShebang(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	scripts := []string{
@@ -1621,7 +1646,7 @@ func TestDemoSeedSkipsExistingFiles(t *testing.T) {
 	customContent := "# My custom requirement\n"
 	require.NoError(t, os.WriteFile(filepath.Join(demoDir, "login-feature.md"), []byte(customContent), 0o644))
 
-	result, err := DemoSeed(dir, false)
+	result, err := DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	// login-feature.md should be skipped
@@ -2154,6 +2179,17 @@ func TestBUG077_SchemaEnumeratesSnippetFields(t *testing.T) {
 	assert.Contains(t, manualResultSchema, `"skip_reason"`)
 }
 
+func TestENH240_SchemaHasOptionalRunProperty(t *testing.T) {
+	// ENH-240 CODEX-006: the manual-result schema documents an optional run property with
+	// the Decision 2 name pattern, and it is NOT in the required list.
+	assert.Contains(t, manualResultSchema, `"run"`,
+		"the schema must document the optional run property")
+	assert.Contains(t, manualResultSchema, `"^[a-z0-9][a-z0-9._-]{0,63}$"`,
+		"the run property must carry the Decision 2 name pattern")
+	assert.NotContains(t, manualResultSchema, `"required": ["test_case_id", "test_case_hash", "framework", "result", "run"]`,
+		"run must stay optional, not required")
+}
+
 func TestBUG077_SchemaResultAcceptsNull(t *testing.T) {
 	// result type must accept null so freshly-stamped files are schema-valid
 	assert.Contains(t, manualResultSchema, `"null"`,
@@ -2412,6 +2448,33 @@ func TestDefaultGuidanceYAML_ContainsPrimeBlock(t *testing.T) {
 		"DefaultGuidanceYAML must include a 'prime:' block for manual pipeline guidance")
 	assert.Contains(t, DefaultGuidanceYAML, "manual-execute",
 		"prime guidance block should reference manual-execute adapter")
+}
+
+// TestBuiltInGuidanceMatchesScaffolded_BUG252_TR001 pins BUG-252 Decision 7 / REV-403 TR-001:
+// the compiled-in guidance text (config.DefaultGuidance, printed when a project has no file)
+// is byte-identical, spaces included, to the scaffolded file's block for every key -- the one
+// allowed difference being the create block's Tip line, which lives only in the file.
+func TestBuiltInGuidanceMatchesScaffolded_BUG252_TR001(t *testing.T) {
+	var scaffolded map[string]string
+	require.NoError(t, yaml.Unmarshal([]byte(DefaultGuidanceYAML), &scaffolded))
+
+	builtin := config.DefaultGuidance()
+	for _, key := range []string{"init", "create", "prime", "automate", "execute"} {
+		want := scaffolded[key]
+		if key == "create" {
+			// Drop the Tip line (scaffolded file only); keep every other byte.
+			var kept []string
+			for _, ln := range strings.Split(strings.TrimRight(want, "\n"), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(ln), "Tip:") {
+					continue
+				}
+				kept = append(kept, ln)
+			}
+			want = strings.Join(kept, "\n") + "\n"
+		}
+		assert.Equal(t, want, builtin[key],
+			"built-in %q must match the scaffolded block byte for byte (spaces included)", key)
+	}
 }
 
 func TestInitRedHatYAMLNote(t *testing.T) {
@@ -2736,10 +2799,13 @@ func TestWriteExampleSkills(t *testing.T) {
 	// gtms init --force can refresh a stale v0.3.x copy. WriteExampleSkills skips it.
 	// ENH-232 Decision 9: gtms/skills/README.md joins the same upgrade catalogue, so
 	// WriteExampleSkills no longer owns it either. ENH-232 also adds gtms-okf-index.
+	// ENH-272: gtms/skills/gtms-tests-prime/SKILL.md likewise joins the common-asset
+	// catalogue so gtms init --force can refresh a stale earlier copy; WriteExampleSkills
+	// no longer owns it. ENH-249: gtms/skills/gtms-tests-execute/SKILL.md joins the same
+	// catalogue (AC18) so an untouched earlier copy upgrades to the --env note; it is no
+	// longer owned here either.
 	expectedFiles := []string{
 		"gtms/skills/gtms-tests-automate/SKILL.md",
-		"gtms/skills/gtms-tests-execute/SKILL.md",
-		"gtms/skills/gtms-tests-prime/SKILL.md",
 		"gtms/skills/gtms-tests-verify-intent/SKILL.md",
 		"gtms/skills/gtms-okf-index/SKILL.md",
 	}
@@ -2764,11 +2830,25 @@ func TestWriteExampleSkills(t *testing.T) {
 	assert.NotContains(t, result.FilesSkipped, skillCatalogueReadmeRelPath,
 		"WriteExampleSkills must not even skip-report gtms/skills/README.md")
 
+	// ENH-272: WriteExampleSkills must NOT write or list the gtms-tests-prime skill.
+	assert.NoFileExists(t, filepath.Join(dir, "gtms", "skills", "gtms-tests-prime", "SKILL.md"),
+		"WriteExampleSkills must not write gtms-tests-prime/SKILL.md (owned by installCommonAssets)")
+	assert.NotContains(t, result.FilesCreated, skillPrimeRelPath,
+		"WriteExampleSkills must not list gtms-tests-prime/SKILL.md")
+	assert.NotContains(t, result.FilesSkipped, skillPrimeRelPath,
+		"WriteExampleSkills must not even skip-report gtms-tests-prime/SKILL.md")
+
+	// ENH-249: WriteExampleSkills must NOT write or list the gtms-tests-execute skill.
+	assert.NoFileExists(t, filepath.Join(dir, "gtms", "skills", "gtms-tests-execute", "SKILL.md"),
+		"WriteExampleSkills must not write gtms-tests-execute/SKILL.md (owned by installCommonAssets)")
+	assert.NotContains(t, result.FilesCreated, skillExecuteRelPath,
+		"WriteExampleSkills must not list gtms-tests-execute/SKILL.md")
+	assert.NotContains(t, result.FilesSkipped, skillExecuteRelPath,
+		"WriteExampleSkills must not even skip-report gtms-tests-execute/SKILL.md")
+
 	// Verify name: frontmatter matches directory name for each SKILL.md it writes.
 	skillDirs := []string{
 		"gtms-tests-automate",
-		"gtms-tests-execute",
-		"gtms-tests-prime",
 		"gtms-tests-verify-intent",
 		"gtms-okf-index",
 	}

@@ -84,6 +84,14 @@ var rootCmd = &cobra.Command{
 		}
 		appConfig = cfg
 
+		// ENH-275 (CODEX-001): refuse the reserved framework word `agent` on the write/other
+		// commands BEFORE any filesystem migration below, from the already-parsed flags, so a
+		// refusal never migrates a legacy layout or rewrites config/prompts. The per-command
+		// RunE guards remain as defense in depth.
+		if err := refuseReservedFrameworkPreRun(cmd); err != nil {
+			return err
+		}
+
 		// ENH-098 + ENH-164/165 interaction: a v0.2.0-shape install whose
 		// parent dir was renamed via ENH-098 (e.g. gtms -> testing) still
 		// has its legacy cases/ slot under the renamed parent
@@ -255,10 +263,13 @@ func init() {
 	rootCmd.AddCommand(newDeleteCmd())
 	rootCmd.AddCommand(newAutomateCmd())
 	rootCmd.AddCommand(newExecuteCmd())
+	rootCmd.AddCommand(newImportCmd())
 	rootCmd.AddCommand(newStatusCmd())
+	rootCmd.AddCommand(newShowCmd())
 	rootCmd.AddCommand(newGapsCmd())
 	rootCmd.AddCommand(newTriageCmd())
 	rootCmd.AddCommand(newMapCmd())
+	rootCmd.AddCommand(newCompareCmd())
 	rootCmd.AddCommand(newLinkCmd())
 	rootCmd.AddCommand(newListCmd())
 	rootCmd.AddCommand(newResetCmd())

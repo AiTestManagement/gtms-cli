@@ -467,3 +467,189 @@ func TestMove_PreservesBody(t *testing.T) {
 	assert.Contains(t, string(content), "# Task Body")
 	assert.Contains(t, string(content), "This is the task description.")
 }
+
+// --- BUG-249 Decision 3: LatestCompletePrimeRun ---
+
+// writePrimeTask writes a prime task file by hand into gtms/tasks/<statusDir>/ so created
+// times and task IDs are exact (a prime made by the command cannot be given a time).
+func writePrimeTask(t *testing.T, root, statusDir, id, target, created, run string) {
+	t.Helper()
+	dir := filepath.Join(root, "gtms", "tasks", statusDir)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	status := "complete"
+	if statusDir == "error" {
+		status = "error"
+	}
+	fm := "---\n" +
+		"id: " + id + "\n" +
+		"type: prime\n" +
+		"target: " + target + "\n" +
+		"adapter: agent-prime\n" +
+		"status: " + status + "\n" +
+		"created: \"" + created + "\"\n" +
+		"branch: main\n" +
+		"framework: manual\n"
+	if run != "" {
+		fm += "run: \"" + run + "\"\n" // quoted, as GTMS writes it (yaml.Marshal of a string)
+	}
+	fm += "---\n"
+	p := filepath.Join(dir, id+"-prime-"+target+".md")
+	require.NoError(t, os.WriteFile(p, []byte(fm), 0o644))
+}
+
+func TestLatestCompletePrimeRun(t *testing.T) {
+	t.Run("latest completed by created time", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "complete", "task-aaaa0001", "tc-0000000a", "2026-12-01T10:00:00Z", "w")
+		writePrimeTask(t, root, "complete", "task-aaaa0002", "tc-0000000a", "2026-12-01T11:00:00Z", "x")
+		run, known := LatestCompletePrimeRun(root, "tc-0000000a")
+		assert.True(t, known)
+		assert.Equal(t, "x", run)
+	})
+
+	t.Run("latest completed had no run -> not known", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "complete", "task-aaaa0003", "tc-0000000b", "2026-12-01T10:00:00Z", "x")
+		writePrimeTask(t, root, "complete", "task-aaaa0004", "tc-0000000b", "2026-12-01T11:00:00Z", "")
+		run, known := LatestCompletePrimeRun(root, "tc-0000000b")
+		assert.False(t, known)
+		assert.Equal(t, "", run)
+	})
+
+	t.Run("failed later prime erases nothing", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "complete", "task-aaaa0005", "tc-0000000c", "2026-12-01T10:00:00Z", "x")
+		writePrimeTask(t, root, "error", "task-aaaa0006", "tc-0000000c", "2026-12-01T11:00:00Z", "")
+		run, known := LatestCompletePrimeRun(root, "tc-0000000c")
+		assert.True(t, known)
+		assert.Equal(t, "x", run)
+	})
+
+	t.Run("only prime failed -> not known", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "error", "task-aaaa0007", "tc-0000000d", "2026-12-01T10:00:00Z", "x")
+		run, known := LatestCompletePrimeRun(root, "tc-0000000d")
+		assert.False(t, known)
+		assert.Equal(t, "", run)
+	})
+
+	t.Run("tie on created time -> greatest task ID", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "complete", "task-aaaa0008", "tc-0000000e", "2026-12-01T10:00:00Z", "w")
+		writePrimeTask(t, root, "complete", "task-ffff0009", "tc-0000000e", "2026-12-01T10:00:00Z", "x")
+		run, known := LatestCompletePrimeRun(root, "tc-0000000e")
+		assert.True(t, known)
+		assert.Equal(t, "x", run, "ffff0009 > aaaa0008")
+	})
+
+	t.Run("unreadable task file is silently skipped", func(t *testing.T) {
+		root := t.TempDir()
+		writePrimeTask(t, root, "complete", "task-aaaa000a", "tc-0000000f", "2026-12-01T10:00:00Z", "x")
+		// A prime task file whose front matter is not valid YAML.
+		bad := filepath.Join(root, "gtms", "tasks", "complete", "task-ffff000b-prime-tc-0000000f.md")
+		require.NoError(t, os.WriteFile(bad, []byte("---\nnot: [valid\n---\n"), 0o644))
+		run, known := LatestCompletePrimeRun(root, "tc-0000000f")
+		assert.True(t, known)
+		assert.Equal(t, "x", run, "the unreadable file is left out, the readable one decides")
+
+		// With only the unreadable file left, it is no reason for a refusal.
+		require.NoError(t, os.Remove(filepath.Join(root, "gtms", "tasks", "complete", "task-aaaa000a-prime-tc-0000000f.md")))
+		run, known = LatestCompletePrimeRun(root, "tc-0000000f")
+		assert.False(t, known)
+		assert.Equal(t, "", run)
+	})
+
+	t.Run("no complete dir -> not known", func(t *testing.T) {
+		root := t.TempDir()
+		run, known := LatestCompletePrimeRun(root, "tc-11111111")
+		assert.False(t, known)
+		assert.Equal(t, "", run)
+	})
+}
+
+// writeRawPrimeTask writes a prime task file verbatim into gtms/tasks/complete/, so a test
+// can control the exact YAML (BUG-249 CODEX-002 left-out forms).
+func writeRawPrimeTask(t *testing.T, root, filename, content string) {
+	t.Helper()
+	dir := filepath.Join(root, "gtms", "tasks", "complete")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filename), []byte(content), 0o644))
+}
+
+// TestLatestCompletePrimeRun_LeavesOutInvalid (BUG-249 CODEX-002): a structurally invalid
+// completed prime task must be silently left out, exactly like an unreadable one, so it can
+// never outrank genuine prime history. Each case pairs a VALID earlier prime under "x" with
+// an invalid NEWER task that would win if it were accepted; the result must still be "x".
+func TestLatestCompletePrimeRun_LeavesOutInvalid(t *testing.T) {
+	// A newer (2026-12-02) task whose only fault is the given run line / created / id.
+	mk := func(id, created, runLine string) string {
+		s := "---\nid: " + id + "\ntype: prime\ntarget: tc-0000000a\nadapter: agent-prime\n" +
+			"status: complete\ncreated: " + created + "\nbranch: main\nframework: manual\n"
+		if runLine != "" {
+			s += runLine + "\n"
+		}
+		return s + "---\n"
+	}
+	newTime := `"2026-12-02T10:00:00Z"`
+	cases := []struct{ name, content string }{
+		{"run-not-text-int", mk("task-bbbb0002", newTime, "run: 123")},
+		{"run-not-text-bool", mk("task-bbbb0003", newTime, "run: true")},
+		{"run-not-text-date", mk("task-bbbb0004", newTime, "run: 2026-12-02")},
+		{"run-invalid-name-space", mk("task-bbbb0005", newTime, `run: "Bad Name"`)},
+		{"run-invalid-name-upper", mk("task-bbbb0006", newTime, `run: "SONNET"`)},
+		{"run-invalid-char-at", mk("task-bbbb0007", newTime, `run: "a@b"`)},
+		{"run-control-char", mk("task-bbbb0008", newTime, "run: \"a\\x01b\"")},
+		{"created-unparseable", mk("task-bbbb0009", "zzzz", "run: later")},
+		{"id-non-canonical", mk("not-a-task-id", newTime, "run: later")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writePrimeTask(t, root, "complete", "task-aaaa0001", "tc-0000000a", "2026-12-01T10:00:00Z", "x")
+			writeRawPrimeTask(t, root, "task-invalid-prime-tc-0000000a.md", c.content)
+			run, known := LatestCompletePrimeRun(root, "tc-0000000a")
+			assert.True(t, known, "the valid earlier prime still decides")
+			assert.Equal(t, "x", run, "the invalid newer task is left out, so x wins")
+		})
+	}
+
+	// A quoted number IS a valid run name (ENH-240), so a prime under run: "123" is kept.
+	t.Run("run-quoted-number-is-valid", func(t *testing.T) {
+		root := t.TempDir()
+		writeRawPrimeTask(t, root, "task-cccc0001-prime-tc-0000000a.md",
+			mk("task-cccc0001", newTime, `run: "123"`))
+		run, known := LatestCompletePrimeRun(root, "tc-0000000a")
+		assert.True(t, known)
+		assert.Equal(t, "123", run)
+	})
+}
+
+// TestCompletedPrimeRuns_ReadsDirOnce (BUG-249 CLAUDE-003): the folder path's single call
+// lists gtms/tasks/complete/ once for the whole folder, where the old per-test-case lookup
+// listed it once per test case. Counted through the primeScanReadDir seam, as BUG-253
+// counted reads through its index seams.
+func TestCompletedPrimeRuns_ReadsDirOnce(t *testing.T) {
+	root := t.TempDir()
+	writePrimeTask(t, root, "complete", "task-aaaa0001", "tc-0000000a", "2026-12-01T10:00:00Z", "w")
+	writePrimeTask(t, root, "complete", "task-aaaa0002", "tc-0000000a", "2026-12-01T11:00:00Z", "x")
+	writePrimeTask(t, root, "complete", "task-aaaa0003", "tc-0000000b", "2026-12-01T10:00:00Z", "y")
+	writePrimeTask(t, root, "complete", "task-aaaa0004", "tc-0000000c", "2026-12-01T10:00:00Z", "z")
+
+	var listCalls int
+	orig := primeScanReadDir
+	primeScanReadDir = func(dir string) ([]os.DirEntry, error) { listCalls++; return orig(dir) }
+	defer func() { primeScanReadDir = orig }()
+
+	m := CompletedPrimeRuns(root)
+	assert.Equal(t, 1, listCalls, "the folder scan lists gtms/tasks/complete once")
+	assert.Equal(t, "x", m["tc-0000000a"], "latest completed prime for each target")
+	assert.Equal(t, "y", m["tc-0000000b"])
+	assert.Equal(t, "z", m["tc-0000000c"])
+
+	// Contrast: the per-test-case lookup the folder NO LONGER uses lists once per call.
+	listCalls = 0
+	for _, tc := range []string{"tc-0000000a", "tc-0000000b", "tc-0000000c"} {
+		LatestCompletePrimeRun(root, tc)
+	}
+	assert.Equal(t, 3, listCalls, "per-test-case lookup lists once per call (what the folder avoids)")
+}

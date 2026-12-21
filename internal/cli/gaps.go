@@ -30,11 +30,23 @@ missing artefacts, and manual test cases with spec drift.
   gtms gaps tc-a1b2c3d4  -- error (positional arg is a folder; use 'gtms status tc-...' for per-TC views)
   gtms gaps --json       -- machine-readable JSON output
   gtms gaps -r           -- include test cases from subdirectories
-  gtms gaps --framework bats  -- show one framework's coverage`,
+  gtms gaps --framework bats  -- limit the report to one framework's coverage
+
+When a folder's test cases are in subfolders, the folder view names those subfolders in
+one line (how many test cases in which subfolders) instead of, or after, its report.
+--json is not changed: it covers only the test cases directly in the folder and keeps
+its shape; use -r to include the subfolders.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := GetProjectRoot()
 			cfg := GetConfig()
+
+			// ENH-275 Decision 13: gaps does not take the two filter words. `agent` is
+			// refused like the other commands (gaps never shows run_kind), and `manual`
+			// prints what it prints today. The refusal comes before any output.
+			if err := refuseReservedFramework(framework); err != nil {
+				return err
+			}
 
 			// BUG-128 v2: non-fatal "did you mean" hint (stderr only).
 			if hint := frameworkHint(framework, knownFrameworks(cfg, root)); hint != "" {
@@ -72,7 +84,12 @@ missing artefacts, and manual test cases with spec drift.
 			// the arg is TC-shaped AND no folder of that name exists. REV-119:
 			// IsBulkFolder delegates to the containment-checked resolver, so an
 			// out-of-tree symlink is NOT treated as an existing folder here.
-			normalised := normaliseTarget(args[0])
+			trimmedArg, terr := trimPaddedTestCaseID(root, args[0])
+			if terr != nil {
+				output.Errorf(terr.Error(), "")
+				return output.AsDisplayed(terr)
+			}
+			normalised := normaliseTarget(trimmedArg)
 			if isTestCaseID(normalised) && !IsBulkFolder(root, normalised) {
 				output.Errorf("argument must be a folder, not a TC ID",
 					"Use 'gtms status "+normalised+"' for per-TC detail.")
@@ -95,7 +112,7 @@ missing artefacts, and manual test cases with spec drift.
 
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output as JSON")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Include test cases from subdirectories")
-	cmd.Flags().StringVar(&framework, "framework", "", "Select one framework per test case (non-matching test cases show as not-set)")
+	cmd.Flags().StringVar(&framework, "framework", "", "Limit the report to one framework")
 
 	return cmd
 }
@@ -119,8 +136,7 @@ func runGapsFolderSummary(w io.Writer, projectRoot string, jsonOut bool, default
 			return finishWithIdentityDiagnostics(diags)
 		}
 		fmt.Fprintln(w, "No test cases found.")
-		fmt.Fprintln(w)
-		output.Dimln(w, "Next: gtms create <folder> --reference <doc>  \u2014 create your first test cases")
+		printReadViewHint("Next: gtms create <folder> --reference <doc>  -- create your first test cases")
 		return finishWithIdentityDiagnostics(diags)
 	}
 
@@ -145,8 +161,7 @@ func runGapsFolderSummary(w io.Writer, projectRoot string, jsonOut bool, default
 	}
 	tbl.Render(w)
 
-	fmt.Fprintln(w)
-	output.Dimln(w, "Next: gtms gaps <folder>  \u2014 see detailed gap breakdown")
+	printReadViewHint("Next: gtms gaps <folder>  -- see detailed gap breakdown")
 	return finishWithIdentityDiagnostics(diags)
 }
 
@@ -186,14 +201,28 @@ func runGaps(w io.Writer, projectRoot string, scope *reader.ScopeInfo, jsonOut b
 		fmt.Fprintln(w)
 	}
 
+	// BUG-251: a folder view (a folder target, not -r, not --json) looks one level
+	// below the folder and prints one line naming the subfolders. The count never
+	// changes what gaps counts (Decision 4), so the look below uses no framework
+	// filter. --json returned earlier and is unchanged (Decision 2).
+	if scope != nil && !scope.Recursive {
+		// Count-only look below (CLAUDE-002): gaps reads no automation records, tasks
+		// or triage for its one-line count, so a malformed task file is never warned
+		// about here (gaps -r does not scan tasks).
+		sv, sErr := reader.FolderSubfolderNames(projectRoot, scope)
+		if sErr != nil {
+			return failWithIdentityDiagnostics(diags, sErr)
+		}
+		return runGapsFolderView(w, scope, report, diags, sv)
+	}
+
 	// Distinguish empty project from fully covered
 	if report.TotalGaps() == 0 {
 		if report.TotalTestCases == 0 {
 			// ADR-024 5b (e) point 7: an all-affected read is not an empty state.
 			if !diags.Affected() {
 				fmt.Fprintln(w, "No test cases found.")
-				fmt.Fprintln(w)
-				output.Dimln(w, "Next: gtms create <folder> --reference <doc>  \u2014 create your first test cases")
+				printReadViewHint("Next: gtms create <folder> --reference <doc>  -- create your first test cases")
 			}
 		} else {
 			fmt.Fprintln(w, "No coverage gaps found.")
@@ -201,21 +230,21 @@ func runGaps(w io.Writer, projectRoot string, scope *reader.ScopeInfo, jsonOut b
 		return finishWithIdentityDiagnostics(diags)
 	}
 
+	printGapsReportBody(w, report)
+	return finishWithIdentityDiagnostics(diags)
+}
+
+// printGapsReportBody prints the GAPS REPORT heading and every category. It is the
+// body of the scoped gaps report, shared by the plain path and the BUG-251 folder view.
+func printGapsReportBody(w io.Writer, report *reader.GapReport) {
 	fmt.Fprintln(w, "GAPS REPORT")
 	fmt.Fprintln(w, "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
 	fmt.Fprintln(w)
 
-	// CON-023 / ENH-146 wiring-aware category set. Retired prints
-	// ("Automated but never executed", "Spec coverage but no automation
-	// record", "Stale execution results") removed -- the underlying GapReport
-	// fields are Go-internal carriers (json:"-") with no populated data.
-	// BUG-138: "Requirements without test cases" retired -- the NoTests
-	// category was never populated (no requirements-inventory source).
-	// The JSON "no_tests" key is kept for shape stability (see writeGapsJSON).
+	// CON-023 / ENH-146 wiring-aware category set. BUG-138: "Requirements without
+	// test cases" retired; the JSON "no_tests" key is kept for shape stability.
 	printGapCategory(w, "Test cases without automation", report.NoAutomation)
-	// ENH-202: the currently-failing heading carries the triaged/untriaged split
-	// so a failure campaign can see how much classification work remains; the
-	// entry lines below are unchanged (the split is not a per-entry annotation).
+	// ENH-202: the currently-failing heading carries the triaged/untriaged split.
 	printCurrentlyFailing(w, report.CurrentlyFailing, report.CurrentlyFailingTriaged, report.CurrentlyFailingUntriaged)
 	printGapCategory(w, "Execution errors", report.ExecutionErrors)
 	printGapCategory(w, "Runtime-skipped tests", report.RuntimeSkipped)
@@ -223,7 +252,51 @@ func runGaps(w io.Writer, projectRoot string, scope *reader.ScopeInfo, jsonOut b
 	printGapCategory(w, "Automation scripts changed", report.StaleArtefactHash)
 	printGapCategory(w, "Missing artefacts", report.MissingArtefact)
 	printGapCategory(w, "Manual results with TC drift", report.DriftDetected)
+}
 
+// runGapsFolderView renders the BUG-251 gaps folder view on screen (Decisions 3, 4,
+// 14, 17). A folder of only subfolders prints one line naming them instead of the false
+// "No test cases found."; a folder with test cases of its own prints its report as
+// today and then one "Not shown:" line. A spec file below the folder that cannot be
+// counted makes the view warn and exit 1 via the recursive diagnostics, and such a
+// folder is never called empty. The scope line has already been printed.
+func runGapsFolderView(w io.Writer, scope *reader.ScopeInfo, report *reader.GapReport, ownDiags reader.IdentityDiagnostics, sv reader.SubfolderView) error {
+	// Surface the union of the shallow read (ownDiags) and the recursive subtree read
+	// (sv.Diags), so the shallow diagnostics are consumed and each identity is named
+	// once (ADR-024 (e); Decision 14).
+	diags := reader.CombineDiagnostics(ownDiags, sv.Diags)
+	if report.TotalTestCases == 0 {
+		// No own test cases resolved. CLAUDE-001: if the folder's OWN spec files are
+		// damaged (ownDiags affected), the folder is NOT empty, so do not print the
+		// false "No test cases directly in this folder." -- name the subfolders and let
+		// the warnings stand (Decision 14, ADR-024 5b (e)).
+		if sv.HasSubfolders() {
+			if ownDiags.Affected() {
+				fmt.Fprintf(w, "%s.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
+			} else {
+				fmt.Fprintf(w, "No test cases directly in this folder. %s.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
+			}
+			printReadViewHint("Next: gtms gaps " + folderRelFromScope(scope) + " -r  -- include the subfolders")
+			return finishWithIdentityDiagnostics(diags)
+		}
+		// Nothing countable below. Decision 14: a damaged file below (or own-file
+		// damage) prints the scope line and the warnings only -- never the empty hint.
+		if !sv.BelowDamaged && !diags.Affected() {
+			fmt.Fprintln(w, "No test cases found.")
+			printReadViewHint("Next: gtms create <folder> --reference <doc>  -- create your first test cases")
+		}
+		return finishWithIdentityDiagnostics(diags)
+	}
+
+	// The folder has test cases of its own: its report as today, then one Not-shown line.
+	if report.TotalGaps() == 0 {
+		fmt.Fprintln(w, "No coverage gaps found.")
+	} else {
+		printGapsReportBody(w, report)
+	}
+	if sv.HasSubfolders() {
+		fmt.Fprintf(w, "Not shown: %s. Use -r to include them.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
+	}
 	return finishWithIdentityDiagnostics(diags)
 }
 

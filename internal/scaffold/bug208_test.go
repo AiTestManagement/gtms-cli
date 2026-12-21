@@ -255,7 +255,7 @@ func TestBUG208_HardLinkedGitignoreRefused(t *testing.T) {
 	require.NoError(t, os.MkdirAll(project, 0o755))
 	require.NoError(t, os.MkdirAll(outside, 0o755))
 	gitInitAt(t, project)
-	require.NoError(t, os.WriteFile(filepath.Join(project, "gtms.config"), []byte("project:\n  name: h\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(project, "gtms.config"), []byte("project:\n  name: h\n  repo: org/h\n"), 0o644))
 
 	shared := filepath.Join(outside, "shared.gitignore")
 	const sharedContent = "node_modules/\n"

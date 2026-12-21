@@ -14,7 +14,10 @@ import (
 
 // printGuidance prints the guidance block (What happened + Next + footer) to stderr.
 // If guidanceEnabled is false, nothing is printed.
-func printGuidance(w io.Writer, command string, whatHappened string, projectRoot string, guidanceEnabled bool) {
+// nextBody, when non-nil, supplies the "Next:" block body directly (BUG-252: prime and
+// create work it out from the adapter that ran). When nil, the body is read from the
+// guidance file / built-in defaults keyed by command, as init/automate/execute do.
+func printGuidance(w io.Writer, command string, whatHappened string, projectRoot string, guidanceEnabled bool, nextBody *string) {
 	if !guidanceEnabled {
 		return
 	}
@@ -28,8 +31,14 @@ func printGuidance(w io.Writer, command string, whatHappened string, projectRoot
 	}
 
 	// Next
-	guidance := config.LoadGuidance(projectRoot)
-	if body, ok := guidance[command]; ok && strings.TrimSpace(body) != "" {
+	var body string
+	ok := false
+	if nextBody != nil {
+		body, ok = *nextBody, true
+	} else {
+		body, ok = config.LoadGuidance(projectRoot)[command]
+	}
+	if ok && strings.TrimSpace(body) != "" {
 		fmt.Fprintln(w)
 		output.Dimln(w, "    Next:")
 		for _, line := range strings.Split(strings.TrimRight(body, "\n"), "\n") {
@@ -76,11 +85,20 @@ func whatHappenedAutomate(res *adapter.InvokeResult) string {
 
 // whatHappenedPrime builds the "What happened" text for the prime command.
 // BUG-080: dedicated helper -- uses manual-aware wording, not automate wording.
+// BUG-252 Decision 4: the body names whose template it is, from the prime adapter that ran:
+// Agent for agent-prime(-script), Manual for manual-prime(-script), plain otherwise.
 func whatHappenedPrime(res *adapter.InvokeResult) string {
 	if res.Status == "error" {
 		return fmt.Sprintf("Prime failed: %s", res.Summary)
 	}
-	msg := fmt.Sprintf("Manual result template stamped for %s", res.Target)
+	label := "Result template stamped for"
+	switch res.Adapter {
+	case "agent-prime", "agent-prime-script":
+		label = "Agent result template stamped for"
+	case "manual-prime", "manual-prime-script":
+		label = "Manual result template stamped for"
+	}
+	msg := fmt.Sprintf("%s %s", label, res.Target)
 	if res.ArtifactCount > 0 {
 		msg += fmt.Sprintf(" (%d file generated)", res.ArtifactCount)
 	}
@@ -120,6 +138,24 @@ func whatHappenedInit(result *scaffold.Result) string {
 	return summary
 }
 
+// printReadViewHint prints a read-view "Next:" guidance hint (BUG-236). The ten Next hints of
+// gtms status / gtms gaps / gtms map are guidance: nothing is printed with guidance off, and
+// each line goes to stderr (dimmed) with guidance on. It is called where the hint used to be
+// written to stdout, i.e. just before the command returns through finishWithIdentityDiagnostics,
+// so the hint precedes any ADR-024 warning on stderr and the warning's closing lines stay last
+// (Decision 14). The leading blank line that set the hint apart on stdout is part of the
+// guidance and leaves stdout too (AC3). lines are the hint lines, each already carrying its
+// "Next:" prefix or its indentation.
+func printReadViewHint(lines ...string) {
+	if !guidanceEnabled() {
+		return
+	}
+	fmt.Fprintln(os.Stderr)
+	for _, l := range lines {
+		output.Dimln(os.Stderr, l)
+	}
+}
+
 // guidanceEnabled returns true if guidance is enabled.
 // Safe to call when appConfig is nil (init command).
 func guidanceEnabled() bool {
@@ -131,9 +167,16 @@ func guidanceEnabled() bool {
 }
 
 // printCommandGuidance is a convenience wrapper for pipeline commands that
-// have access to the global config and project root.
+// have access to the global config and project root. The "Next:" body is read from the
+// guidance file / built-in defaults keyed by command (init, automate, execute).
 func printCommandGuidance(command string, whatHappened string) {
-	printGuidance(os.Stderr, command, whatHappened, GetProjectRoot(), guidanceEnabled())
+	printGuidance(os.Stderr, command, whatHappened, GetProjectRoot(), guidanceEnabled(), nil)
+}
+
+// printCommandGuidanceNext is the wrapper for prime and create, whose "Next:" body is worked
+// out from the adapter that ran (BUG-252) and passed in rather than read by command key.
+func printCommandGuidanceNext(command string, whatHappened string, nextBody string) {
+	printGuidance(os.Stderr, command, whatHappened, GetProjectRoot(), guidanceEnabled(), &nextBody)
 }
 
 // whatHappenedBulkAutomate builds the "What happened" text for bulk automate.

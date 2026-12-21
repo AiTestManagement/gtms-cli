@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 	"gopkg.in/yaml.v3"
 )
 
@@ -58,6 +59,76 @@ type ResultContract struct {
 	GitDirty    *bool  `yaml:"git-dirty,omitempty"`
 	ExecutedBy  string `yaml:"executed_by,omitempty"`
 	Environment string `yaml:"environment,omitempty"`
+
+	// ENH-240: the run label this result belongs to. GTMS owns this key on the
+	// handoff (Decision 9): it is stamped from the effective run name and put back
+	// (or removed) if a Tier 2 adapter rewrites the contract with a run of its own.
+	// Its type is RunLabel so reading an old/foreign handoff is tolerant: a run value
+	// that is not valid run-name TEXT (a number, yes/no, date, a rule-breaking string,
+	// a list or a mapping) reads as the empty run name and never fails the parse.
+	Run RunLabel `yaml:"run,omitempty"`
+
+	// ENH-254: the time the test ran (as opposed to Completed, which is when GTMS
+	// recorded the result). Optional and GTMS-written: GTMS writes a normalised
+	// whole-second UTC "Z" value here from --executed-at or from a Tier 2 adapter's
+	// own executed_at (validated first). Its type is ExecutedAtLabel so reading a
+	// foreign or hand-edited handoff is tolerant: a value that is not a scalar string
+	// (a number, boolean, list, mapping or null) reads as empty and never fails the
+	// parse; the invoker inspects the raw node via RawExecutedAt to tell "present but
+	// bad" from "absent" and routes a bad adapter value to an error (Decision 3).
+	ExecutedAt ExecutedAtLabel `yaml:"executed_at,omitempty"`
+}
+
+// ExecutedAtLabel is the handoff executed_at field (ENH-254). On READ it is tolerant:
+// only a scalar string is kept (verbatim, format unvalidated here -- the invoker validates
+// it as RFC3339 with a zone and within the clock allowance); any other YAML (a non-string
+// scalar, a list, a mapping, or null) reads as empty, and reading never fails because of this
+// key. On WRITE GTMS marshals a normalised whole-second UTC "Z" string, and omitempty drops it
+// when empty. The format tolerance mirrors RunLabel; unlike RunLabel it does not pre-judge the
+// text, because a bad adapter-written value must surface as an error that names the field rather
+// than being silently dropped (the invoker reads the raw node for that).
+type ExecutedAtLabel string
+
+// UnmarshalYAML keeps only a scalar string value; anything else reads as empty. It returns nil
+// (never an error) so a non-conforming executed_at cannot fail the surrounding contract parse.
+func (e *ExecutedAtLabel) UnmarshalYAML(value *yaml.Node) error {
+	// ENH-254 (REV-316 CLAUDE-001): keep both a quoted string (!!str) and an unquoted full
+	// RFC3339 timestamp, which yaml.v3 tags !!timestamp. A bare date is also !!timestamp and
+	// is kept verbatim here, but it fails the RFC3339 parse downstream (so it reads as no
+	// trustworthy time). A non-string, non-timestamp scalar, a list, a mapping or null reads
+	// as empty.
+	if value != nil && value.Kind == yaml.ScalarNode && (value.Tag == "!!str" || value.Tag == "!!timestamp") {
+		*e = ExecutedAtLabel(value.Value)
+	} else {
+		*e = ""
+	}
+	return nil
+}
+
+// runNameRule mirrors internal/runlabel's Decision 2 grammar, kept here so the result
+// package stays free of a dependency on runlabel (which it would otherwise import only
+// for this one predicate). The two must agree; runlabel.ValidateName is the authority.
+var runNameRule = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// RunLabel is the handoff/record run field (ENH-240 Decision 9). On READ it is tolerant:
+// only a scalar string that satisfies the run-name rule is kept; any other YAML -- an
+// unquoted number/yes-no/date (a non-string scalar), a rule-breaking string, a list, a
+// mapping, or null -- reads as the empty run name, and reading never fails because of
+// this key. On WRITE it marshals as a plain string, which the YAML encoder quotes when a
+// bare form would reparse as a non-string (so a name like "123" round-trips as text), and
+// omitempty drops it when empty. GTMS only ever writes valid names, so the tolerance
+// matters only for a foreign or pre-change handoff.
+type RunLabel string
+
+// UnmarshalYAML applies the Decision 9 read rule. It returns nil (never an error) so a
+// non-conforming run key cannot fail the surrounding contract parse.
+func (r *RunLabel) UnmarshalYAML(value *yaml.Node) error {
+	if value != nil && value.Kind == yaml.ScalarNode && value.Tag == "!!str" && runNameRule.MatchString(value.Value) {
+		*r = RunLabel(value.Value)
+	} else {
+		*r = ""
+	}
+	return nil
 }
 
 // validStatuses is the set of allowed Status values on a ResultContract.
@@ -231,15 +302,24 @@ func Read(path string) (*ResultContract, error) {
 	sanitized := sanitizeResultYAML(data)
 
 	var rc ResultContract
-	if err := yaml.Unmarshal(sanitized, &rc); err != nil {
+	if err := yamldecode.Unmarshal(sanitized, &rc); err != nil {
 		return nil, fmt.Errorf("parsing result contract: %w", err)
 	}
 
 	return &rc, nil
 }
 
+// DeleteField is a sentinel update value (ENH-240). An updates entry whose value
+// is DeleteField removes that key from the contract instead of setting it. It is the
+// only way the map-merge Update path can DELETE a key rather than blank it: GTMS owns
+// the handoff `run` key (ENH-240 Decision 9 / AC12b), so when a Tier 2 adapter wrote a
+// `run` of its own but the effective run name is empty, GTMS must remove the key, not
+// leave `run: ""` behind. It is a unique pointer, so no real value collides with it.
+var DeleteField = &struct{ sentinel string }{"result.DeleteField"}
+
 // Update reads a result contract, applies updates, and writes it back.
-// The updates map keys correspond to YAML field names.
+// The updates map keys correspond to YAML field names. An updates value of DeleteField
+// removes that key (ENH-240).
 //
 // BUG-209: Update reads and replaces through one shared, no-follow, atomic,
 // metadata-preserving operation, so the bytes merged and the file replaced are
@@ -253,7 +333,7 @@ func Update(path string, updates map[string]interface{}) error {
 		sanitized := sanitizeResultYAML(data)
 
 		var existing map[string]interface{}
-		if err := yaml.Unmarshal(sanitized, &existing); err != nil {
+		if err := yamldecode.Unmarshal(sanitized, &existing); err != nil {
 			return nil, fmt.Errorf("parsing result contract for update: %w", err)
 		}
 
@@ -267,6 +347,10 @@ func Update(path string, updates map[string]interface{}) error {
 		}
 
 		for k, v := range updates {
+			if v == DeleteField {
+				delete(existing, k)
+				continue
+			}
 			existing[k] = v
 		}
 
@@ -276,7 +360,7 @@ func Update(path string, updates map[string]interface{}) error {
 			return nil, fmt.Errorf("marshalling merged contract for validation: %w", err)
 		}
 		var rc ResultContract
-		if err := yaml.Unmarshal(merged, &rc); err != nil {
+		if err := yamldecode.Unmarshal(merged, &rc); err != nil {
 			return nil, fmt.Errorf("parsing merged contract for validation: %w", err)
 		}
 		if err := Validate(&rc); err != nil {
@@ -337,6 +421,157 @@ func ReconstructIfUnchanged(path string, rc *ResultContract, prior HandoffState)
 		return fmt.Errorf("marshalling reconstructed contract: %w", err)
 	}
 	return writeHandoff(path, opReconstruct, data, nil, &prior)
+}
+
+// RawRun returns the raw top-level run value of a result/handoff file, whether that value
+// is a YAML string (!!str), and whether the run key is PRESENT, read from the YAML node
+// WITHOUT the tolerant RunLabel decode (ENH-240 cycle 2 / CODEX-005, cycle 3 / CODEX-001).
+// isString is reported so a caller can tell an adapter's unquoted `run: 123` (which GTMS
+// must overwrite with the quoted text) from a correctly quoted `run: "123"` (left as is),
+// even when their decoded text matches the effective run. A non-scalar run value yields
+// present=true, isString=false, empty rawValue. A missing or unparseable file returns the
+// underlying error.
+func RawRun(path string) (rawValue string, isString, present bool, err error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	var doc yaml.Node
+	if uerr := yamldecode.Unmarshal(sanitizeResultYAML(data), &doc); uerr != nil {
+		return "", false, false, uerr
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return "", false, false, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return "", false, false, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "run" {
+			v := root.Content[i+1]
+			if v.Kind == yaml.ScalarNode {
+				return v.Value, v.Tag == "!!str", true, nil
+			}
+			return "", false, true, nil
+		}
+	}
+	return "", false, false, nil
+}
+
+// RawExecutedAt returns the raw top-level executed_at value of a result/handoff file, whether that
+// value is a YAML string (!!str), and whether the executed_at key is PRESENT, read from the YAML
+// node WITHOUT the tolerant ExecutedAtLabel decode (ENH-254). The invoker uses it to tell an
+// adapter-written executed_at apart from an absent one, and a scalar string (which it then validates
+// as RFC3339) from a non-string value (a number, boolean, list, mapping or null) that is a bad value
+// outright. present=true, isString=false, empty rawValue reports a present-but-non-string value; a
+// present empty/null string reports present=true, isString=true (for a !!str "") or present=true,
+// isString=false (for a bare `executed_at:` / null) -- either way the invoker treats a present value
+// that is empty or does not parse as an error. A missing key returns present=false. A missing or
+// unparseable file returns the underlying error. Mirrors RawRun.
+func RawExecutedAt(path string) (rawValue string, isString, present bool, err error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	var doc yaml.Node
+	if uerr := yamldecode.Unmarshal(sanitizeResultYAML(data), &doc); uerr != nil {
+		return "", false, false, uerr
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return "", false, false, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return "", false, false, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "executed_at" {
+			v := root.Content[i+1]
+			if v.Kind == yaml.ScalarNode {
+				// ENH-254 (REV-316 CLAUDE-001): a quoted string (!!str) and an unquoted
+				// full RFC3339 timestamp (!!timestamp) are both usable scalars; the caller
+				// validates the text via ParseSupplied, so a bare date (also !!timestamp)
+				// is still rejected. A number, boolean or null scalar is not usable.
+				return v.Value, v.Tag == "!!str" || v.Tag == "!!timestamp", true, nil
+			}
+			return "", false, true, nil
+		}
+	}
+	return "", false, false, nil
+}
+
+// RawExecutedBy returns the raw top-level executed_by value of a result/handoff file, whether
+// that value is a YAML string (!!str), and whether the executed_by key is PRESENT, read from the
+// YAML node WITHOUT decoding (ENH-274). The adapter layer uses `present` to tell an
+// adapter-written executed_by -- in any form, including `executed_by: ""` and a bare
+// `executed_by:` / null, which both decode to the empty string -- apart from an absent key, so
+// that GTMS can remove an adapter-written name when no name was worked out (AC3a). A present
+// empty/null value returns present=true with an empty rawValue; a missing key returns
+// present=false. A missing or unparseable file returns the underlying error. Mirrors RawRun /
+// RawExecutedAt.
+func RawExecutedBy(path string) (rawValue string, isString, present bool, err error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	var doc yaml.Node
+	if uerr := yamldecode.Unmarshal(sanitizeResultYAML(data), &doc); uerr != nil {
+		return "", false, false, uerr
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return "", false, false, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return "", false, false, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "executed_by" {
+			v := root.Content[i+1]
+			if v.Kind == yaml.ScalarNode {
+				return v.Value, v.Tag == "!!str", true, nil
+			}
+			return "", false, true, nil
+		}
+	}
+	return "", false, false, nil
+}
+
+// RawEnvironment returns the raw top-level environment value of a result/handoff file, whether
+// that value is a YAML string (!!str), and whether the environment key is PRESENT, read from the
+// YAML node WITHOUT decoding (ENH-249). The adapter layer uses it to own the handoff environment
+// key: GTMS's worked-out value replaces whatever a Tier 2 adapter wrote, and an adapter-written
+// value is removed when GTMS has none (Owner Decision 7). A present empty/null value returns
+// present=true with an empty rawValue; a non-scalar value returns present=true, isString=false; a
+// missing key returns present=false. A missing or unparseable file returns the underlying error.
+// Mirrors RawRun / RawExecutedBy.
+func RawEnvironment(path string) (rawValue string, isString, present bool, err error) {
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		return "", false, false, rerr
+	}
+	var doc yaml.Node
+	if uerr := yamldecode.Unmarshal(sanitizeResultYAML(data), &doc); uerr != nil {
+		return "", false, false, uerr
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return "", false, false, nil
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return "", false, false, nil
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "environment" {
+			v := root.Content[i+1]
+			if v.Kind == yaml.ScalarNode {
+				return v.Value, v.Tag == "!!str", true, nil
+			}
+			return "", false, true, nil
+		}
+	}
+	return "", false, false, nil
 }
 
 // ResultPath returns the expected path for a result contract given a project root and task ID.

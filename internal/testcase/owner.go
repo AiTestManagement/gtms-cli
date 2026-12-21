@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
+	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 )
 
 // ErrOwnerNotFound signals that no candidate proved the requested identity -- the
@@ -227,6 +228,42 @@ func ResolveOwner(projectRoot, target string) (*Owner, error) {
 	}
 	folder, id := SplitQualifiedTarget(target)
 	return snap.RequireOwnerUnderFolder(projectRoot, folder, id)
+}
+
+// ResolveFolderOwners resolves the owned test cases under a cases-relative folder
+// ("" means the whole project), proving ownership once through the snapshot
+// (ADR-024). It refuses the whole set on an Ambiguous or Unprovable candidate, or
+// on an out-of-tree folder link, and returns the resolved Owners. Folder-scope
+// identity resolution lives here, in the testcase package, so no caller outside it
+// touches the cases tree or handles the snapshot's unprovable list directly.
+func ResolveFolderOwners(projectRoot, folder string, recursive bool) ([]*Owner, error) {
+	casesAbs, err := ResolveFolder(projectRoot, folder)
+	if err != nil {
+		return nil, err
+	}
+	rel, rerr := filepath.Rel(pathsafe.CanonicalRoot(projectRoot), casesAbs)
+	if rerr != nil {
+		return nil, fmt.Errorf("resolving the target folder: %w", rerr)
+	}
+	scopeRel := filepath.ToSlash(rel)
+
+	snap, serr := NewSnapshot(projectRoot)
+	if serr != nil {
+		return nil, serr
+	}
+	if err := snap.RequireFolderOwnership(scopeRel, recursive); err != nil {
+		return nil, err
+	}
+	ids, _ := snap.SelectFolder(scopeRel, recursive)
+	owners := make([]*Owner, 0, len(ids))
+	for _, id := range ids {
+		owner, oerr := snap.RequireOwner(id)
+		if oerr != nil {
+			return nil, oerr
+		}
+		owners = append(owners, owner)
+	}
+	return owners, nil
 }
 
 // SplitQualifiedTarget splits a possibly folder-qualified target into its folder

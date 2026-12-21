@@ -97,6 +97,34 @@ const skillCreateRelPath = "gtms/skills/gtms-tests-create/SKILL.md"
 // writeExampleSkillsForParent stops writing this one path.
 const skillCatalogueReadmeRelPath = "gtms/skills/README.md"
 
+// skillPrimeRelPath is the gtms-tests-prime starter skill. ENH-272 joins it to the common
+// upgrade catalogue by the same rules as gtms-tests-create: its current content comes from
+// skillsFS (not a Go const), so commonUpgradeableAssets reads it at call time and
+// writeExampleSkillsForParent stops writing this one path. Its single recognised prior version
+// is the byte-exact v0.3.0-to-v0.4.1 text embedded under priorversions/ (LF-pinned), so gtms
+// init --force refreshes a pristine earlier copy in place and keeps an edited one with a
+// .gtms-new companion.
+const skillPrimeRelPath = "gtms/skills/gtms-tests-prime/SKILL.md"
+
+// skillCompareRelPath is the gtms-compare starter skill. ENH-267 Decision 6 joins it to the
+// common upgrade catalogue by the same rules as gtms-tests-create and gtms-tests-prime: its
+// current content comes from skillsFS (not a Go const), so commonUpgradeableAssets reads it at
+// call time and writeExampleSkillsForParent stops writing this one path. It has two recognised
+// prior texts (ENH-245 at 67c3653d8 and ENH-276 at 39286d60a), both LF-pinned under
+// priorversions/, so gtms init --force refreshes a pristine earlier copy in place and keeps an
+// edited one with a .gtms-new companion. Before ENH-267 the skill was create-only and never
+// upgraded (the behaviour the removed spec tc-5ba15233 pinned).
+const skillCompareRelPath = "gtms/skills/gtms-compare/SKILL.md"
+
+// skillExecuteRelPath is the gtms-tests-execute starter skill. ENH-249 joins it to the common
+// upgrade catalogue by the same rules as gtms-tests-create/prime/compare: its current content
+// comes from skillsFS (not a Go const), so commonUpgradeableAssets reads it at call time and
+// writeExampleSkillsForParent stops writing this one path. Before ENH-249 it was create-only and
+// never upgraded; its single recognised prior is the pre-ENH-249 text embedded under
+// priorversions/ (LF-pinned), so gtms init --force refreshes a pristine earlier copy in place and
+// keeps an edited one with a .gtms-new companion.
+const skillExecuteRelPath = "gtms/skills/gtms-tests-execute/SKILL.md"
+
 // demoCreateScriptRelPath is the demo create adapter, upgraded under gtms init --force --demo.
 const demoCreateScriptRelPath = "_demo/adapters/create-demo.sh"
 
@@ -116,6 +144,7 @@ var bug203PriorVersionFile = map[string]string{
 	"gtms/schemas/manual-result.schema.json":             "manual-result.schema.json",
 	skillCreateRelPath:                                   "gtms-tests-create-SKILL.md",
 	skillCatalogueReadmeRelPath:                          "skills-README-v030.md",
+	skillPrimeRelPath:                                    "gtms-tests-prime-SKILL.md",
 	demoCreateScriptRelPath:                              "create-demo.sh",
 }
 
@@ -129,6 +158,121 @@ var bug203PriorVersionFile = map[string]string{
 // source.
 var bug203ExtraPriorVersionFiles = map[string][]string{
 	skillCreateRelPath: {"gtms-tests-create-SKILL-v040.md"},
+}
+
+// bug215PriorVersionFiles registers the pre-fix v0.4.x body of each of the nine BUG-215
+// scaffolded scripts (the bodies shipped through v0.4.1, before the safe-artefact fix) as
+// a recognised prior version. gtms init --force then upgrades an untouched pre-fix copy to
+// the safely-serialised version. For the five scripts that changed in v0.4.0
+// (manual/agent create, manual/agent prime, create-demo) this APPENDS to the v0.3.3 prior
+// already in bug203PriorVersionFile. The other four (the two execute scripts and the two
+// demo automate scripts) have had a single body since v0.3.0, so this is their only
+// recognised prior; they also newly join the upgrade path (commonUpgradeableAssets and the
+// demo upgrade loop, BUG-215 Decision 5). The v0.2.0 bodies are deliberately NOT registered
+// (Decision 6, matching BUG-197): an unrecognised v0.2.0 copy falls through to the
+// .gtms-new companion path.
+var bug215PriorVersionFiles = map[string][]string{
+	"gtms/adapters/manual-create-script.sh":  {"manual-create-script-v041.sh"},
+	"gtms/adapters/agent-create-script.sh":   {"agent-create-script-v041.sh"},
+	"gtms/adapters/manual-prime-script.sh":   {"manual-prime-script-v041.sh"},
+	"gtms/adapters/agent-prime-script.sh":    {"agent-prime-script-v041.sh"},
+	demoCreateScriptRelPath:                  {"create-demo-v041.sh"},
+	"gtms/adapters/manual-execute-script.sh": {"manual-execute-script-v041.sh"},
+	"gtms/adapters/agent-execute-script.sh":  {"agent-execute-script-v041.sh"},
+	"_demo/adapters/automate-demo-sh.sh":     {"automate-demo-sh-v041.sh"},
+	"_demo/adapters/automate-demo-cmd.sh":    {"automate-demo-cmd-v041.sh"},
+}
+
+// enh245ReadmePriorVersionFiles registers the two six-skill catalogue READMEs as recognised
+// priors so gtms init --force upgrades an untouched six-skill README in place once the shipped
+// README gains the seventh starter skill (gtms-compare). ENH-245 Decision 2.
+//
+//   - skills-README-v041.md is the README v0.4.1 scaffolded. It was never registered as a prior,
+//     so an untouched v0.4.1 project got a .gtms-new companion instead of an in-place upgrade;
+//     registering it here is the Decision 2 / AC3 defect fix.
+//   - skills-README-pre-compare.md is the README integration scaffolded before this change.
+//
+// The v0.3.0-v0.4.0 five-skill README stays registered via bug203PriorVersionFile
+// (skills-README-v030.md), which this APPENDS to, so all three six/five-skill READMEs upgrade in
+// place. isKnownPriorAsset scans the whole slice.
+var enh245ReadmePriorVersionFiles = map[string][]string{
+	skillCatalogueReadmeRelPath: {"skills-README-v041.md", "skills-README-pre-compare.md"},
+}
+
+// enh267CompareSkillPriorVersionFiles registers the two earlier shipped gtms-compare skill texts
+// as recognised priors so gtms init --force upgrades an untouched earlier copy in place (ENH-267
+// Decision 6). There are two because ENH-276 changed the skill once after ENH-245 shipped it:
+//
+//   - gtms-compare-SKILL-first.md is the skill at commit 67c3653d8 (the last ENH-245 change),
+//     before the --no-run flags.
+//   - gtms-compare-SKILL-second.md is the skill at commit 39286d60a (ENH-276), with the --no-run
+//     flags. It is the text shipped on integration before this change.
+//
+// Both are LF-pinned via priorversions/.gitattributes; recognition is EOL-insensitive regardless,
+// so a copy checked out with CRLF endings is still refreshed in place. isKnownPriorAsset scans the
+// whole slice.
+var enh267CompareSkillPriorVersionFiles = map[string][]string{
+	skillCompareRelPath: {"gtms-compare-SKILL-first.md", "gtms-compare-SKILL-second.md"},
+}
+
+// enh266CompareSkillPriorVersionFiles registers the gtms-compare skill text shipped on
+// integration just before the ENH-266 wording change (the reference-side example and the
+// removed "unsure" sentence) as a THIRD recognised prior, so gtms init --force still upgrades
+// an untouched copy of that text in place (ENH-266 Decision 6). The two earlier ENH-267 texts
+// stay registered and byte-unchanged; this APPENDS a third after them. isKnownPriorAsset scans
+// the whole slice, so a project holding any of the three is recognised and upgraded.
+//
+//   - gtms-compare-SKILL-third.md is the skill at commit ee926a1fc (the ENH-267 shipped body),
+//     the text a project made by the last interim build holds.
+//
+// It is LF-pinned via priorversions/.gitattributes; recognition is EOL-insensitive regardless.
+var enh266CompareSkillPriorVersionFiles = map[string][]string{
+	skillCompareRelPath: {"gtms-compare-SKILL-third.md"},
+}
+
+// enh267ReadmePriorVersionFiles registers the seven-skill catalogue README that shipped on
+// integration from ENH-245 (3143e3ba7) through the ENH-267 base (40c690b5f) as a recognised
+// prior (REV-389 CLAUDE-001 / F1). ENH-267 edits the README (the gtms-compare row and the
+// refresh note), so without this an untouched copy of that seven-skill README would be kept
+// with a .gtms-new companion instead of upgraded in place. It is appended after the three
+// five/six-skill priors ENH-245 registered; isKnownPriorAsset scans the whole slice.
+var enh267ReadmePriorVersionFiles = map[string][]string{
+	skillCatalogueReadmeRelPath: {"skills-README-pre-enh267.md"},
+}
+
+// enh249SkillPriorVersionFiles registers the pre-ENH-249 shipped text of the gtms-tests-prime
+// and gtms-tests-execute starter skills as recognised priors, so gtms init --force refreshes an
+// untouched earlier copy in place once ENH-249 adds the --env note to each (ENH-249 AC18). The
+// prime skill already had a prior (bug203 / ENH-272); this APPENDS to it. The execute skill was
+// create-only and never upgraded before ENH-249, so this is its first prior and it newly joins
+// commonUpgradeableAssets. Both snapshots are LF-pinned via priorversions/.gitattributes;
+// recognition is EOL-insensitive, so a copy checked out with CRLF endings is still refreshed in
+// place. isKnownPriorAsset scans the whole slice.
+//
+// CLAUDE-003: the execute skill was create-only before ENH-249, so init --force never upgraded
+// it and no earlier text was ever registered. Register its pre-ENH-249 (v0.4.1 / integration)
+// body AND the two distinct earlier shipped bodies -- v0.3.0 and v0.3.3-v0.4.0 -- so an untouched
+// copy from any of those releases upgrades in place to the --env note instead of getting a
+// .gtms-new companion. All three are byte-exact LF snapshots; recognition is EOL-insensitive.
+var enh249SkillPriorVersionFiles = map[string][]string{
+	skillPrimeRelPath: {"gtms-tests-prime-SKILL-enh249.md"},
+	skillExecuteRelPath: {
+		"gtms-tests-execute-SKILL-enh249.md", // v0.4.1 / integration (pre-ENH-249)
+		"gtms-tests-execute-SKILL-v033.md",   // v0.3.3 and v0.4.0 (identical)
+		"gtms-tests-execute-SKILL-v030.md",   // v0.3.0
+	},
+}
+
+// bug260ReadmePriorVersionFiles registers the catalogue README as it shipped on integration
+// before BUG-260 (the three-skill upgrade bullet, without gtms-tests-execute) as a fifth
+// recognised prior. BUG-260 corrects the shipped README's upgrade list, so without this an
+// untouched copy of the pre-fix README would be kept with a .gtms-new companion instead of
+// upgraded in place. It is appended AFTER the four priors registered today (v030 five-skill,
+// v041 six-skill, pre-compare six-skill, pre-enh267 seven-skill); index 0 stays the v030
+// prior, on which other tests depend. The snapshot is LF-pinned via priorversions/.gitattributes;
+// recognition is EOL-insensitive. isKnownPriorAsset scans the whole slice.
+var bug260ReadmePriorVersionFiles = map[string][]string{
+	skillCatalogueReadmeRelPath: {"skills-README-pre-bug260.md"},
 }
 
 // priorVersionFile reads a byte-exact v0.3.x snapshot from priorVersionsFS. A missing
@@ -158,6 +302,81 @@ func init() {
 			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
 		}
 	}
+	// BUG-215: append the pre-fix v0.4.x body of each of the nine scaffolded scripts as a
+	// recognised prior, so an untouched pre-fix copy upgrades to the safe-artefact version.
+	// isKnownPriorAsset scans the whole slice, so the v0.3.3 priors (five scripts) stay
+	// recognised too; the four newly-upgradeable scripts gain their first prior entry here.
+	for rel, files := range bug215PriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// BUG-197: changing the shipped bats runner and classifier (the skip-marker rule)
+	// turns their pre-fix bodies -- as shipped at a4573f944 (the runner v0.3.3-v0.4.1,
+	// the classifier v0.3.0-v0.4.1) -- into recognised prior versions, so gtms init
+	// --force --preset bats refreshes an untouched existing project in place. Each body
+	// is the byte-exact snapshot embedded under priorversions/; recognition is
+	// EOL-insensitive. The runner keeps its earlier pre-BUG-196 prior (appended, not
+	// displaced). The classifier had no prior entry before, so a present copy was always
+	// skipped; it now gains one. The v0.2.0 runner and classifier are deliberately NOT
+	// registered -- they fall through to the .gtms-new companion path (tc-55884862,
+	// tc-e6254930).
+	PresetAssetPriorVersions["gtms/adapters/bats-runner.sh"] = append(
+		PresetAssetPriorVersions["gtms/adapters/bats-runner.sh"],
+		priorVersionFile("bats-runner-pre-bug197.sh"))
+	PresetAssetPriorVersions["gtms/adapters/lib/bats-tap.sh"] = []string{
+		priorVersionFile("bats-tap-pre-bug197.sh"),
+	}
+	// ENH-245 Decision 2: register both six-skill catalogue READMEs (v0.4.1 and the integration
+	// README before the seventh skill) as recognised priors, appended after the v0.3.0-v0.4.0
+	// five-skill prior so an untouched six-skill README upgrades in place to the seven-skill one.
+	for rel, files := range enh245ReadmePriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// ENH-267 Decision 6: register the two earlier gtms-compare skill texts (ENH-245 and
+	// ENH-276) as recognised priors so gtms init --force refreshes an untouched earlier copy in
+	// place. The skill had no prior entry before (it was create-only), so these are its first.
+	for rel, files := range enh267CompareSkillPriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// ENH-266 Decision 6: append the pre-wording-change gtms-compare skill (the ENH-267 shipped
+	// body) as a third recognised prior, after the two ENH-267 texts, so an untouched copy of
+	// the last interim build's skill upgrades in place to the reworded skill.
+	for rel, files := range enh266CompareSkillPriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// REV-389 F1: register the seven-skill catalogue README that shipped on integration before
+	// ENH-267 as a recognised prior, appended after the five/six-skill priors, so an untouched
+	// copy upgrades in place to the new refresh-note README.
+	for rel, files := range enh267ReadmePriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// ENH-249 AC18: register the pre-ENH-249 prime and execute starter-skill texts as recognised
+	// priors so an untouched earlier copy upgrades in place to the --env note. The prime entry is
+	// appended after its bug203/ENH-272 prior; the execute skill gains its first prior here and
+	// newly joins the upgrade path (commonUpgradeableAssets + the writeExampleSkills skip).
+	for rel, files := range enh249SkillPriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
+	// BUG-260 Decision 3: register the pre-BUG-260 catalogue README (the three-skill upgrade
+	// bullet) as a fifth recognised prior, appended after the four existing README priors, so an
+	// untouched copy upgrades in place to the corrected four-skill README instead of getting a
+	// .gtms-new companion. The four earlier priors keep their order; index 0 stays v030.
+	for rel, files := range bug260ReadmePriorVersionFiles {
+		for _, file := range files {
+			PresetAssetPriorVersions[rel] = append(PresetAssetPriorVersions[rel], priorVersionFile(file))
+		}
+	}
 }
 
 // commonUpgradeableAssets returns the all-preset scaffolded producer files that gtms init
@@ -176,6 +395,27 @@ func commonUpgradeableAssets() ([]PresetAsset, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading embedded skills catalogue README: %w", err)
 	}
+	// ENH-272: the gtms-tests-prime skill is layout-neutral shipped content read from
+	// skillsFS, so it upgrades in place from its pristine earlier prior and keeps an edited
+	// copy with a companion -- exactly as the gtms-tests-create skill does.
+	primeSkill, err := skillsFS.ReadFile("skills/gtms-tests-prime/SKILL.md")
+	if err != nil {
+		return nil, fmt.Errorf("reading embedded gtms-tests-prime skill: %w", err)
+	}
+	// ENH-267 Decision 6: the gtms-compare skill is layout-neutral shipped content read from
+	// skillsFS, so it upgrades in place from either earlier prior and keeps an edited copy with
+	// a companion -- exactly as the gtms-tests-create and gtms-tests-prime skills do.
+	compareSkill, err := skillsFS.ReadFile("skills/gtms-compare/SKILL.md")
+	if err != nil {
+		return nil, fmt.Errorf("reading embedded gtms-compare skill: %w", err)
+	}
+	// ENH-249 AC18: the gtms-tests-execute skill is layout-neutral shipped content read from
+	// skillsFS, so it upgrades in place from its pre-ENH-249 prior and keeps an edited copy with
+	// a companion -- exactly as the other starter skills do. It joins the upgrade path here.
+	executeSkill, err := skillsFS.ReadFile("skills/gtms-tests-execute/SKILL.md")
+	if err != nil {
+		return nil, fmt.Errorf("reading embedded gtms-tests-execute skill: %w", err)
+	}
 	return []PresetAsset{
 		{RelPath: "gtms/test/templates/manual-testcase.template.md", Content: TestcaseTemplateMD, Perm: 0o644},
 		{RelPath: "gtms/test/templates/agent-testcase.template.md", Content: TestcaseTemplateMD, Perm: 0o644},
@@ -185,10 +425,18 @@ func commonUpgradeableAssets() ([]PresetAsset, error) {
 		{RelPath: "gtms/adapters/agent-create-script.sh", Content: agentCreateScript, Perm: 0o755},
 		{RelPath: "gtms/adapters/manual-prime-script.sh", Content: manualPrimeScript, Perm: 0o755},
 		{RelPath: "gtms/adapters/agent-prime-script.sh", Content: agentPrimeScript, Perm: 0o755},
+		// BUG-215 Decision 5: the two execute scripts join the upgrade path (were
+		// create-only via writeParentFileIfNotExists). An untouched earlier copy is
+		// refreshed in place; an edited copy is kept with a .gtms-new companion.
+		{RelPath: "gtms/adapters/manual-execute-script.sh", Content: manualExecuteScript, Perm: 0o755},
+		{RelPath: "gtms/adapters/agent-execute-script.sh", Content: agentExecuteScript, Perm: 0o755},
 		{RelPath: "gtms/test/guides/gtms-test-case-authoring-guide.md", Content: starterGuideContent, Perm: 0o644},
 		{RelPath: "gtms/schemas/manual-result.schema.json", Content: manualResultSchema, Perm: 0o644},
 		{RelPath: skillCreateRelPath, Content: string(skill), Perm: 0o644},
 		{RelPath: skillCatalogueReadmeRelPath, Content: string(readme), Perm: 0o644},
+		{RelPath: skillPrimeRelPath, Content: string(primeSkill), Perm: 0o644},
+		{RelPath: skillCompareRelPath, Content: string(compareSkill), Perm: 0o644},
+		{RelPath: skillExecuteRelPath, Content: string(executeSkill), Perm: 0o644},
 	}, nil
 }
 
@@ -653,7 +901,10 @@ func adapterStubScript(adapterName, command string) string {
 # To report results, write YAML to $GTMS_RESULT_FILE with at minimum:
 #   status: complete (or error)
 #   result: pass (or fail/skip/error -- required when status: complete)
-#   artefact: path/to/output
+#   artefact: "path/to/output"
+# Quote the artefact path and escape it for YAML (BUG-215): an unquoted path
+# containing " #" (a legal folder name such as "qa #1") is read as a comment and
+# truncated. The scaffolded scripts wrap it as: artefact: "$(yaml_escape "$VAR")".
 
 echo "STUB: %s adapter not yet implemented" >&2
 exit 1
@@ -688,7 +939,7 @@ const DefaultGuidanceYAML = `init: |
 create: |
   gtms status <folder>           -- see your test cases in the pipeline
   or
-  gtms prime <tc-id> --framework manual   -- record a manual test result
+  gtms prime <tc-id> --framework manual   -- stamp a manual result template
   Tip: edit gtms/adapters/manual-create-script.sh to customise the test case template
 
 prime: |
@@ -856,7 +1107,7 @@ adapter: agent-create-script
 mode: sync
 status: complete
 result: pass
-artefact: ${OUTFILE}
+artefact: "$(yaml_escape "$OUTFILE")"
 summary: "Created agent-create-script test case ${ID}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 REOF
@@ -1018,7 +1269,7 @@ adapter: manual-create-script
 mode: sync
 status: complete
 result: pass
-artefact: ${OUTFILE}
+artefact: "$(yaml_escape "$OUTFILE")"
 summary: "Created manual-create-script test case ${ID}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 REOF
@@ -1229,6 +1480,22 @@ fi
 # Count files created
 FILE_COUNT=$(ls "$GTMS_OUTPUT_DIR"/*.md 2>/dev/null | wc -l)
 
+# yaml_escape: Encode a value for safe insertion as a YAML double-quoted scalar.
+# BUG-215: a path containing " #", a quote, a backslash or a colon-space must not
+# break the handoff YAML (YAML reads " #" as a comment); wrap and escape.
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # Update handoff contract
 if [ -n "$GTMS_RESULT_FILE" ]; then
 cat > "$GTMS_RESULT_FILE" <<REOF
@@ -1239,7 +1506,7 @@ adapter: demo
 mode: sync
 status: complete
 result: pass
-artefact: ${GTMS_OUTPUT_DIR}
+artefact: "$(yaml_escape "$GTMS_OUTPUT_DIR")"
 summary: "Created ${FILE_COUNT} demo test cases"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 REOF
@@ -1281,6 +1548,22 @@ SPECEOF
 
 chmod +x "$SPEC_FILE"
 
+# yaml_escape: Encode a value for safe insertion as a YAML double-quoted scalar.
+# BUG-215: a path containing " #", a quote, a backslash or a colon-space must not
+# break the handoff YAML (YAML reads " #" as a comment); wrap and escape.
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # Update handoff contract
 if [ -n "$GTMS_RESULT_FILE" ]; then
 cat > "$GTMS_RESULT_FILE" <<REOF
@@ -1291,7 +1574,7 @@ adapter: demo-sh
 mode: sync
 status: complete
 result: pass
-artefact: ${SPEC_FILE}
+artefact: "$(yaml_escape "$SPEC_FILE")"
 summary: "Generated sh test script for ${GTMS_TESTCASE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 REOF
@@ -1319,6 +1602,22 @@ SPEC_FILE="$GTMS_OUTPUT_DIR/${GTMS_TESTCASE}-test.cmd"
 # Write a Windows batch file
 printf '@echo off\r\nREM Auto-generated test script for %s\r\necho PASS: %s\r\nexit /b 0\r\n' "$GTMS_TESTCASE" "$GTMS_TESTCASE" > "$SPEC_FILE"
 
+# yaml_escape: Encode a value for safe insertion as a YAML double-quoted scalar.
+# BUG-215: a path containing " #", a quote, a backslash or a colon-space must not
+# break the handoff YAML (YAML reads " #" as a comment); wrap and escape.
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # Update handoff contract
 if [ -n "$GTMS_RESULT_FILE" ]; then
 cat > "$GTMS_RESULT_FILE" <<REOF
@@ -1329,7 +1628,7 @@ adapter: demo-cmd
 mode: sync
 status: complete
 result: pass
-artefact: ${SPEC_FILE}
+artefact: "$(yaml_escape "$SPEC_FILE")"
 summary: "Generated cmd test script for ${GTMS_TESTCASE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 REOF
@@ -1474,7 +1773,7 @@ else
             STATUS="complete"
             RESULT="skip"
             PASS_COUNT=$(echo "${OUTPUT}" | grep -Ec '^ok ' || true)
-            SKIP_COUNT=$(echo "${OUTPUT}" | grep -Eci '^ok .* # skip' || true)
+            SKIP_COUNT=$(echo "${OUTPUT}" | count_bats_skips)
             PASS_ONLY=$((PASS_COUNT - SKIP_COUNT))
             if [ "$PASS_ONLY" -eq 0 ]; then
                 SUMMARY="All ${SKIP_COUNT} tests skipped"
@@ -1754,6 +2053,11 @@ const manualResultSchema = `{
       "type": "string",
       "description": "Optional metadata: git branch at prime time"
     },
+    "run": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "Optional: the run label this result belongs to (ENH-240 --run); 1-64 chars, lower-case letters, digits, dot, hyphen, underscore, starting with a letter or digit"
+    },
     "executed_by": {
       "type": "string",
       "description": "Identity that recorded the result (stamped by gtms-pass/fail/skip snippet)"
@@ -1923,7 +2227,7 @@ adapter: manual-prime-script
 mode: sync
 status: complete
 result: pass
-artefact: ${GTMS_OUTPUT_FILE}
+artefact: "$(yaml_escape "$GTMS_OUTPUT_FILE")"
 summary: "Stamped manual result template for ${GTMS_TESTCASE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -2042,7 +2346,7 @@ adapter: agent-prime-script
 mode: sync
 status: complete
 result: pass
-artefact: ${GTMS_OUTPUT_FILE}
+artefact: "$(yaml_escape "$GTMS_OUTPUT_FILE")"
 summary: "Stamped manual result template for ${GTMS_TESTCASE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -2098,6 +2402,22 @@ if [ -n "$GTMS_RESULT_TESTCASE_HASH" ] && [ "$GTMS_TESTCASE_HASH" != "$GTMS_RESU
   echo "WARN: test case has changed since prime -- drift diagnostics recorded" >&2
 fi
 
+# yaml_escape: Encode a value for safe insertion as a YAML double-quoted scalar.
+# BUG-215: a path containing " #", a quote, a backslash or a colon-space must not
+# break the handoff YAML (YAML reads " #" as a comment); wrap and escape.
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # --- Write handoff contract ---
 cat > "$GTMS_RESULT_FILE" <<EOF
 task: ${GTMS_TASK_ID}
@@ -2107,7 +2427,7 @@ adapter: manual-execute-script
 mode: sync
 status: complete
 result: ${GTMS_RESULT_VALUE}
-artefact: ${GTMS_RESULT_TEMPLATE}
+artefact: "$(yaml_escape "$GTMS_RESULT_TEMPLATE")"
 summary: "Manual execute result for ${GTMS_TESTCASE}: ${GTMS_RESULT_VALUE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -2162,6 +2482,22 @@ if [ -n "$GTMS_RESULT_TESTCASE_HASH" ] && [ "$GTMS_TESTCASE_HASH" != "$GTMS_RESU
   echo "WARN: test case has changed since prime -- drift diagnostics recorded" >&2
 fi
 
+# yaml_escape: Encode a value for safe insertion as a YAML double-quoted scalar.
+# BUG-215: a path containing " #", a quote, a backslash or a colon-space must not
+# break the handoff YAML (YAML reads " #" as a comment); wrap and escape.
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # --- Write handoff contract ---
 cat > "$GTMS_RESULT_FILE" <<EOF
 task: ${GTMS_TASK_ID}
@@ -2171,7 +2507,7 @@ adapter: agent-execute-script
 mode: sync
 status: complete
 result: ${GTMS_RESULT_VALUE}
-artefact: ${GTMS_RESULT_TEMPLATE}
+artefact: "$(yaml_escape "$GTMS_RESULT_TEMPLATE")"
 summary: "Agent execute result for ${GTMS_TESTCASE}: ${GTMS_RESULT_VALUE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -2209,6 +2545,7 @@ const batsTapHelper = `#!/bin/sh
 # Usage:
 #   . "$(dirname "$0")/lib/bats-tap.sh"
 #   STATUS=$(echo "$TAP_OUTPUT" | classify_bats_status)
+#   SKIPS=$(echo "$TAP_OUTPUT" | count_bats_skips)
 #
 # classify_bats_status reads TAP output from stdin and prints one of:
 #   pass     -- at least one result line, not all skips, no failures
@@ -2217,11 +2554,29 @@ const batsTapHelper = `#!/bin/sh
 #   error    -- no TAP result lines found at all
 #
 # Semantic parity with the deleted Go function classifyBATSSkip (ENH-094):
-#   - any "not ok" line                          -> fail
-#   - every result line is "ok N # skip ..." (>=1) -> skipped  (all-skip rule)
-#   - all-pass with no skips                     -> pass
-#   - mixed pass+skip (>=1 pass, >=1 skip)       -> skipped   (ENH-126: any skip demotes)
-#   - no result lines at all                     -> error
+#   - any "not ok" line                           -> fail
+#   - every result line carries the skip marker (>=1) -> skipped  (all-skip rule)
+#   - all-pass with no skips                      -> pass
+#   - mixed pass+skip (>=1 pass, >=1 skip)        -> skipped   (ENH-126: any skip demotes)
+#   - no result lines at all                      -> error
+#
+# BUG-197 (Owner Decision, option 1): an "ok" line is a skip when, and only when,
+# it carries the skip marker -- a space, then "#", then a space, then the word
+# "skip" in any letter case, then either the end of the line or a space. Whatever
+# follows the marker is the reason. A titleless skip line is "ok 10 # skip" (the
+# space comes from after the test number). This is the single rule; both
+# classify_bats_status and count_bats_skips apply it, so a runner's result and its
+# skip count can never disagree. Known leftover case: a passing test whose title
+# itself ends with, or contains, the marker in that exact form (e.g. "plain title
+# ends with # skip") is still read as a skip -- the TAP text cannot tell it from a
+# real skip with no reason. Quote the text ('# skip') or reword the title to avoid
+# it.
+
+# _bats_ok_line_is_skip returns 0 iff its argument -- a TAP line already known to
+# start with "ok " -- carries the BUG-197 skip marker.
+_bats_ok_line_is_skip() {
+    printf '%s\n' "$1" | grep -Eqi ' # skip( |$)'
+}
 
 classify_bats_status() {
     local result_lines=0
@@ -2236,12 +2591,9 @@ classify_bats_status() {
                 fail_lines=$((fail_lines + 1))
                 ;;
             "ok "*)
-                # Check for skip directive: "# skip" (case-insensitive).
-                if echo "$line" | grep -qi '# skip'; then
-                    result_lines=$((result_lines + 1))
+                result_lines=$((result_lines + 1))
+                if _bats_ok_line_is_skip "$line"; then
                     skip_lines=$((skip_lines + 1))
-                else
-                    result_lines=$((result_lines + 1))
                 fi
                 ;;
         esac
@@ -2257,6 +2609,27 @@ classify_bats_status() {
     else
         echo "pass"
     fi
+}
+
+# count_bats_skips reads TAP output from stdin and prints the number of "ok"
+# result lines that carry the skip marker, by the one rule above. Runners take
+# their summary skip count from this so the result and the summary always agree
+# (BUG-197).
+count_bats_skips() {
+    local skips=0
+    local line
+
+    while IFS= read -r line; do
+        case "$line" in
+            "ok "*)
+                if _bats_ok_line_is_skip "$line"; then
+                    skips=$((skips + 1))
+                fi
+                ;;
+        esac
+    done
+
+    echo "$skips"
 }
 `
 

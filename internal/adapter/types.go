@@ -33,6 +33,7 @@ type AdapterContext struct {
 	ContextFile        string
 	Guides             string
 	Environment        string // target environment from --env flag
+	RunName            string // ENH-240: effective run label from --run (execute, prime); passed to adapters as {run} / GTMS_RUN
 	TestCaseIDs        string // Comma-separated list of pre-generated tc-{8hex} IDs (create command only)
 	TestCaseName       string // Optional name for create command (second positional arg)
 	TestCaseHash       string // Pre-computed hash of the test case file content (ENH-132: manual prime)
@@ -49,7 +50,14 @@ type AdapterContext struct {
 	Framework          string // Resolved framework for the current command (ENH-151: used by BuiltinAutomate)
 	ResultFramework    string // Parsed framework from manual result file (ENH-133)
 	ManualExecuteError error  // Deferred validation error from Go-side parsing (ENH-133)
-	Force              bool   // AdapterContext carrier for force flag (not exported to adapters)
+	// ManualResultBytes is the raw manual result file exactly as GTMS read and
+	// validated it, BEFORE the adapter ran (ENH-265 Decision 4). It carries any
+	// reassign-run edit GTMS already made to the run: line (AC7) and none of the
+	// adapter's own later edits (drift fields, a script's result: rewrite). It is
+	// written as the byte-identical copy beside the execution record on a
+	// successful manual result; nil on every non-manual path.
+	ManualResultBytes []byte
+	Force             bool // AdapterContext carrier for force flag (not exported to adapters)
 	// OutputDirConfigured is true when output-dir was explicitly set in the adapter
 	// config (BUG-125). It lets the Tier-0 BuiltinAutomate action prefer the configured
 	// ctx.OutputDir over the framework-native default (FrameworkSupport.OutputDir). A
@@ -158,6 +166,9 @@ type CommandFlags struct {
 	ContextFile  string // create + automate: path to context file
 	Context      string // create + automate: content of context file (read at CLI level)
 	Environment  string // automate + execute only: target environment (e.g. staging, production)
+	Run          string // ENH-240: execute + prime only: effective run label (from --run, or taken from the primed result file)
+	ExecutedAt   string // ENH-254: execute only: the --executed-at flag value, already validated and normalised to whole-second UTC "Z" (empty when not given)
+	ReassignRun  bool   // ENH-240: execute only: with --run, move a primed result to the new run by rewriting its run: line
 	ExecutedBy   string // ENH-125: pre-resolved identity for executed_by field (already through the precedence chain)
 	Folder       string // create only: the positional folder arg for create
 	Reference    string // create only: the --reference flag value
@@ -172,5 +183,5 @@ type CommandFlags struct {
 	// config-or-folder computation. create only.
 	ResolvedOutputDir string
 	ArtefactHash      string // execute only: SHA-256 hash of the artefact file at invocation time
-	Force        bool   // automate: reprocess and overwrite existing output files
+	Force             bool   // automate: reprocess and overwrite existing output files
 }

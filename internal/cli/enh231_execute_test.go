@@ -61,7 +61,7 @@ func runBulk(t *testing.T, root, folder string, cfg *config.Config, force bool) 
 	cmd.SetContext(context.Background())
 	var err error
 	out := captureStderr(t, func() {
-		err = runBulkExecute(cmd, root, folder, "", "", "", "", force, false, false, false)
+		err = runBulkExecute(cmd, root, folder, "", "", "", "", force, false, false, false, "", false, false, "", false)
 	})
 	return out, err
 }

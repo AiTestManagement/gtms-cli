@@ -322,14 +322,15 @@ title: Mixed wiring TC
 		"strict --framework=manual must select the manual wiring")
 }
 
-// TestScanTerminalResults_SameSecondCompletedTiebreaksByMtime pins the
-// rule that when two terminal handoffs for the same (target, framework)
-// share an RFC3339-second Completed stamp, the file with the later mtime
-// wins. Without this tiebreaker, `os.ReadDir` iteration order picks the
-// winner — non-deterministic on ext4, so a re-execute that completes in
-// the same wall-clock second as the original error can fail to clear the
-// dashboard. See tc-e3b7c650 in test/acceptance/stale-failed-override/.
-func TestScanTerminalResults_SameSecondCompletedTiebreaksByMtime(t *testing.T) {
+// TestScanTerminalResults_SameSecondCompletedTiebreaksByOutcome pins the ENH-254
+// Decision 4 / AC17 tiebreak that SUPERSEDES the earlier same-second mtime rule: when
+// two terminal handoffs for the same (target, framework) share a Completed stamp (and
+// neither carries an executed_at, so the time the test ran is equal) and the same
+// recorded time, a result that did NOT pass outranks a pass (fail-closed), then the
+// greatest task ID decides -- never file mtime, which is non-deterministic across
+// machines. In practice a re-execute lands a later `completed` and wins at the
+// recorded-time level; only a genuine same-instant tie falls to outcome.
+func TestScanTerminalResults_SameSecondCompletedTiebreaksByOutcome(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, filepath.Join("gtms/test/cases", "tc-tie01-reexec.md"), `---
 gtms_schema: "test-case/v2"
@@ -371,8 +372,7 @@ title: Same-second completed tiebreaker
 
 	hit, ok := overlay[overlayKey("tc-tie01", "bats")]
 	require.True(t, ok, "overlay must surface a hit for (tc-tie01, bats)")
-	assert.Equal(t, "complete", hit.Status, "later-mtime handoff must win on Completed-stamp tie")
-	assert.Equal(t, "pass", hit.Result, "result must reflect the later-mtime (complete) handoff")
+	assert.Equal(t, "error", hit.Status, "on a full same-instant tie, the non-pass (error) outranks the pass (ENH-254 AC17)")
 }
 
 // TestPipelineStatus_Join_ManualReadyPreserved pins the manual-ready

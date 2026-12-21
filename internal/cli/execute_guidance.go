@@ -20,11 +20,36 @@ import (
 // emitted after all per-test-case lines, before the summary. Everything is
 // read-only analysis -- no wiring is written here.
 
+// bulkHashPair is one old -> new artefact-hash transition accepted under a changed
+// script file (ENH-263 / REV-391 CODEX-004).
+type bulkHashPair struct {
+	oldHash string
+	newHash string
+}
+
 // bulkAcceptGroup accumulates one changed script's accepted-and-started tests.
+// ENH-263 / REV-391 CODEX-004: several test cases can share one changed file yet have
+// different RECORDED hashes (wired at different script versions), so the group keeps
+// the DISTINCT old -> new pairs and the grouped notice prints one Hash line for each,
+// not one per test case and not only the first.
 type bulkAcceptGroup struct {
 	scriptRel  string
 	wiringRels []string
 	started    int
+	pairs      []bulkHashPair
+}
+
+// addPair records a distinct old -> new transition for the group, in first-seen order.
+func (grp *bulkAcceptGroup) addPair(oldHash, newHash string) {
+	if oldHash == "" || newHash == "" {
+		return
+	}
+	for _, p := range grp.pairs {
+		if p.oldHash == oldHash && p.newHash == newHash {
+			return
+		}
+	}
+	grp.pairs = append(grp.pairs, bulkHashPair{oldHash: oldHash, newHash: newHash})
 }
 
 // bulkAcceptFailure is one accepted test case whose process could not start.
@@ -33,6 +58,8 @@ type bulkAcceptFailure struct {
 	scriptRel string
 	wiringRel string
 	reason    string
+	oldHash   string // ENH-263 Decision 12
+	newHash   string
 }
 
 // bulkRefuseTC is one refused test case in a shared-script refusal group.
@@ -54,8 +81,8 @@ type bulkGuidance struct {
 	framework string // run's --framework (may be "")
 	recursive bool
 
-	acceptOrder  []string
-	acceptGroups map[string]*bulkAcceptGroup
+	acceptOrder   []string
+	acceptGroups  map[string]*bulkAcceptGroup
 	couldNotStart []bulkAcceptFailure
 
 	refuseOrder  []string
@@ -84,9 +111,9 @@ func newBulkGuidance(root, folder, framework string, recursive bool) *bulkGuidan
 // addAccepted records a test case whose script change was accepted. started
 // reports whether its process launched (Draft D2 counts started processes; a
 // process that started then failed still counts as "ran").
-func (g *bulkGuidance) addAccepted(tcID, scriptRel, wiringRel string, started bool, reason string) {
+func (g *bulkGuidance) addAccepted(tcID, scriptRel, wiringRel string, started bool, reason, oldHash, newHash string) {
 	if !started {
-		g.couldNotStart = append(g.couldNotStart, bulkAcceptFailure{tcID: tcID, scriptRel: scriptRel, wiringRel: wiringRel, reason: reason})
+		g.couldNotStart = append(g.couldNotStart, bulkAcceptFailure{tcID: tcID, scriptRel: scriptRel, wiringRel: wiringRel, reason: reason, oldHash: oldHash, newHash: newHash})
 		return
 	}
 	grp, ok := g.acceptGroups[scriptRel]
@@ -97,6 +124,7 @@ func (g *bulkGuidance) addAccepted(tcID, scriptRel, wiringRel string, started bo
 	}
 	grp.wiringRels = append(grp.wiringRels, wiringRel)
 	grp.started++
+	grp.addPair(oldHash, newHash)
 }
 
 // addRefusedScriptChange records a refuse-mode script-change refusal, grouped by
@@ -118,6 +146,11 @@ func (g *bulkGuidance) emit() {
 	for _, scriptRel := range g.acceptOrder {
 		grp := g.acceptGroups[scriptRel]
 		fmt.Fprintf(os.Stderr, "\n%s changed.\n", filepath.ToSlash(grp.scriptRel))
+		// ENH-263 / REV-391 CODEX-004: one Hash line for each distinct old -> new pair
+		// under this changed file, directly after the line naming it.
+		for _, p := range grp.pairs {
+			printAcceptedHashLine(p.oldHash, p.newHash)
+		}
 		noun := "test cases"
 		if grp.started == 1 {
 			noun = "test case"
@@ -132,7 +165,7 @@ func (g *bulkGuidance) emit() {
 	// Draft E: accepted but could not start -- reported separately per test case.
 	for _, f := range g.couldNotStart {
 		fmt.Fprintln(os.Stderr)
-		printAcceptedCouldNotStartSingle(f.scriptRel, f.tcID, f.reason, f.wiringRel)
+		printAcceptedCouldNotStartSingle(f.scriptRel, f.tcID, f.reason, f.wiringRel, f.oldHash, f.newHash)
 	}
 
 	// Draft C: grouped refuse-mode refusals with a fail-closed safe hint.

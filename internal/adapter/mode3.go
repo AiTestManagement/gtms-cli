@@ -72,3 +72,36 @@ func ValidateReservedMode3Framework(adapterName, flagFramework, configFramework,
 	}
 	return "", "", false
 }
+
+// ValidatePrimeRun refuses `gtms prime --run` with an ASYNCHRONOUS prime adapter
+// (ENH-240 AC5b / Owner Decision 4). GTMS writes the run label into the result file
+// after the prime adapter has produced it; a background (async) adapter returns before
+// the file exists and GTMS has no later prime step at which to add the line, so the named
+// prime is refused before anything is written. runSet is true when --run was given.
+//
+// The mode decision lives here, in the adapter package, rather than in the command file,
+// so the CLI never branches on tier/mode (CLAUDE.md rule 2) -- prime.go calls this exactly
+// as execute.go calls ValidateReservedMode3Framework. The returned (message, hint) pair is
+// shaped for output.Errorf; refused is false with empty strings when the run is permitted.
+func ValidatePrimeRun(resolved *ResolvedAdapter, runSet bool) (message, hint string, refused bool) {
+	if runSet && resolved != nil && resolved.Mode == "async" {
+		return "--run cannot be used with an asynchronous prime adapter",
+			"GTMS records the run label after the prime adapter produces the result file, which it cannot do for a background (async) adapter. Use a synchronous prime adapter, or prime without --run.",
+			true
+	}
+	return "", "", false
+}
+
+// ValidatePrimeEnv mirrors ValidatePrimeRun for ENH-249: GTMS writes the environment
+// line into the result file AFTER a synchronous prime adapter has produced it, which
+// it cannot do for a background (async) adapter, so --env with an async prime adapter
+// is refused before anything is written (ENH-249 Decision 2 / AC3). The mode decision
+// lives here, not in the thin CLI (CLAUDE rule 2).
+func ValidatePrimeEnv(resolved *ResolvedAdapter, envSet bool) (message, hint string, refused bool) {
+	if envSet && resolved != nil && resolved.Mode == "async" {
+		return "--env cannot be used with an asynchronous prime adapter",
+			"GTMS records the environment after the prime adapter produces the result file, which it cannot do for a background (async) adapter. Use a synchronous prime adapter, or prime without --env.",
+			true
+	}
+	return "", "", false
+}

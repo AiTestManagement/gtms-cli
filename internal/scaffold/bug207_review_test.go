@@ -54,7 +54,7 @@ func TestBUG207_CODEX002_DemoSeedRefusesInvalidDiscovery(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, p, ".gtms-root"), nil, 0o644))
 	}
 
-	res, err := DemoSeed(dir, false)
+	res, err := DemoSeed(dir, DemoOptions{})
 	require.Error(t, err, "DemoSeed must refuse an ambiguous layout instead of defaulting to gtms")
 	assert.Nil(t, res)
 

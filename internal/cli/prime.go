@@ -13,6 +13,7 @@ import (
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/output"
 	"github.com/aitestmanagement/gtms-cli/internal/pipeline"
+	"github.com/aitestmanagement/gtms-cli/internal/runlabel"
 	"github.com/aitestmanagement/gtms-cli/internal/task"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
 	"github.com/spf13/cobra"
@@ -28,6 +29,8 @@ func newPrimeCmd() *cobra.Command {
 	var contextFileFlag string
 	var forceFlag bool
 	var updateHashFlag bool
+	var runFlag string
+	var environmentFlag string
 
 	cmd := &cobra.Command{
 		Use:   "prime <test-case-id>",
@@ -42,13 +45,19 @@ Three modes:
   First prime   -- stamps a fresh template (default).
   --update-hash -- refreshes test_case_hash on an existing result file and
                   strips drift fields, preserving any filled result: value
-                  and prior EXECUTE status (manual framework only).
-  --force       -- destructive overwrite (loses all filled content).
+                  and prior EXECUTE status (manual framework only). This is how
+                  you clear the drift mark the read views show on a recorded
+                  result whose test case spec has changed since it was recorded.
+  --force       -- destructive overwrite of the live result file. Content not
+                  yet recorded with 'gtms execute' is lost. A result already
+                  recorded keeps its evidence in its copy under gtms/execution/.
 
 Examples:
   gtms prime tc-a1b2c3d4                         -- stamp manual result template
+  gtms prime tc-a1b2c3d4 --run pr-481            -- stamp it and record pr-481 as the run label
+  gtms prime tc-a1b2c3d4 --env staging           -- stamp it and record staging as the environment
   gtms prime tc-a1b2c3d4 --update-hash           -- refresh hash, keep result
-  gtms prime tc-a1b2c3d4 --force                 -- overwrite an existing result file
+  gtms prime tc-a1b2c3d4 --force                 -- overwrite the live result file (recorded results keep their evidence)
 
 Zero-AI manual testing flow:
   1. gtms init                                          -- scaffold project
@@ -67,6 +76,12 @@ Adapter execution:
 			cfg := GetConfig()
 			root := GetProjectRoot()
 
+			// ENH-275 Decision 10: refuse --framework agent before anything is written.
+			// This is the command that leaked a task file under gtms/tasks/error/ before.
+			if err := refuseReservedFramework(frameworkFlag); err != nil {
+				return err
+			}
+
 			// Validate: git repo exists and git can be run (ENH-189)
 			if err := requireGitRepo(ctx, root, notARepoHintDefault); err != nil {
 				return err
@@ -77,7 +92,37 @@ Adapter execution:
 				return err
 			}
 
-			target := normaliseTarget(args[0])
+			// ENH-240: validate --run syntax before anything is written (AC2). Also
+			// refuse the --update-hash + --run combination (Decision 3 / AC6): update-hash
+			// keeps the file as it is apart from the hash, so the two cannot combine.
+			runSet := cmd.Flags().Changed("run")
+			if runSet {
+				if err := runlabel.ValidateName(runFlag); err != nil {
+					output.Errorf(err.Error(), "")
+					return output.AsDisplayed(err)
+				}
+				if updateHashFlag {
+					msg := "--update-hash and --run cannot be used together"
+					output.Errorf(msg, "--update-hash only refreshes the test_case_hash; prime a fresh result file with --run instead.")
+					return output.AsDisplayed(errors.New(msg))
+				}
+			}
+
+			// ENH-249: --env with --update-hash is refused before anything is written, as
+			// --run is: --update-hash only refreshes the hash of an existing result file.
+			envSet := cmd.Flags().Changed("env")
+			if envSet && updateHashFlag {
+				msg := "--update-hash and --env cannot be used together"
+				output.Errorf(msg, "--update-hash only refreshes the test_case_hash; prime a fresh result file with --env instead.")
+				return output.AsDisplayed(errors.New(msg))
+			}
+
+			trimmedArg, terr := trimPaddedTestCaseID(root, args[0])
+			if terr != nil {
+				output.Errorf(terr.Error(), "")
+				return output.AsDisplayed(terr)
+			}
+			target := normaliseTarget(trimmedArg)
 
 			// Validate: target is safe
 			if err := validateTargetID(target); err != nil {
@@ -200,6 +245,23 @@ Adapter execution:
 					resolved.Name, resolved.Tier, resolved.Mode)
 			}
 
+			// ENH-240 (AC5b / Decision 4): prime --run with an asynchronous prime adapter
+			// is refused before any task, handoff or result file is written. The mode
+			// decision lives in the adapter package (CLAUDE.md rule 2); the CLI only calls
+			// it, as execute.go does with ValidateReservedMode3Framework.
+			if msg, hint, refused := adapter.ValidatePrimeRun(resolved, runSet); refused {
+				output.Errorf(msg, hint)
+				return output.AsDisplayed(errors.New(msg))
+			}
+
+			// ENH-249 Decision 2 / AC3: --env with an asynchronous prime adapter is refused
+			// before anything is written -- GTMS writes the environment line after the adapter
+			// produces the file, which it cannot do for a background adapter.
+			if msg, hint, refused := adapter.ValidatePrimeEnv(resolved, envSet); refused {
+				output.Errorf(msg, hint)
+				return output.AsDisplayed(errors.New(msg))
+			}
+
 			// Build flags
 			flags := adapter.CommandFlags{
 				Owner:       owner,
@@ -209,6 +271,8 @@ Adapter execution:
 				ContextFile: absContextPath,
 				Context:     contextContent,
 				Force:       forceFlag,
+				Run:         runFlag,         // ENH-240: effective run name for prime is the flag value
+				Environment: environmentFlag, // ENH-249: prime --env rides task -> handoff, {environment}/GTMS_ENVIRONMENT, and the result file's contract block
 			}
 
 			// Start spinner for sync adapters
@@ -229,8 +293,9 @@ Adapter execution:
 				return err
 			}
 
-			// BUG-080: dedicated prime output -- no longer reuses automate formatting
-			formatPrimeOutput(result)
+			// BUG-080: dedicated prime output -- no longer reuses automate formatting.
+			// BUG-252: the hint follows the prime adapter that ran and carries the run.
+			formatPrimeOutput(result, runFlag)
 
 			// BUG-135: propagate adapter-level failures as non-zero exit code,
 			// matching the contract in create.go and execute.go.
@@ -250,6 +315,8 @@ Adapter execution:
 	cmd.Flags().StringVar(&contextFileFlag, "context-file", "", "Path to context file")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite existing result file")
 	cmd.Flags().BoolVar(&updateHashFlag, "update-hash", false, "Refresh test_case_hash and clear drift fields, preserving execute history")
+	cmd.Flags().StringVar(&runFlag, "run", "", "Run label to record on the result file and pass to the adapter (lower-case letters, digits, dot, hyphen, underscore; 1-64 chars)")
+	cmd.Flags().StringVar(&environmentFlag, "env", "", "Environment label written into the result file and recorded on the execution record, and passed to the adapter; GTMS does not route on it. The value is committed to a file, so it must not hold a secret.")
 
 	return cmd
 }
@@ -257,13 +324,17 @@ Adapter execution:
 // formatPrimeOutput prints the result of a prime command.
 // BUG-080: dedicated renderer -- uses "Primed" wording and reads from the
 // "prime" guidance key, not the "automate" key.
-func formatPrimeOutput(res *adapter.InvokeResult) {
+// BUG-252: the "Next:" hint is worked out from the prime adapter that ran (res.Adapter)
+// and the run it was given; a user-edited prime block is still printed verbatim. The hint
+// is printed after a failed prime too, as before.
+func formatPrimeOutput(res *adapter.InvokeResult, run string) {
+	nextBody := primeNextBody(GetProjectRoot(), res.Adapter, run)
 	if res.Status == "error" {
 		output.Errorf(
 			fmt.Sprintf("Task failed: %s", res.Filename),
 			res.Summary,
 		)
-		printCommandGuidance("prime", whatHappenedPrime(res))
+		printCommandGuidanceNext("prime", whatHappenedPrime(res), nextBody)
 		return
 	}
 
@@ -287,7 +358,7 @@ func formatPrimeOutput(res *adapter.InvokeResult) {
 		output.Warnf(w)
 	}
 
-	printCommandGuidance("prime", whatHappenedPrime(res))
+	printCommandGuidanceNext("prime", whatHappenedPrime(res), nextBody)
 }
 
 // validatePrimeFolderStructure checks that the required directories for prime exist.

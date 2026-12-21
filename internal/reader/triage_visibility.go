@@ -23,6 +23,7 @@ import (
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
 	"github.com/aitestmanagement/gtms-cli/internal/triage"
+	"github.com/aitestmanagement/gtms-cli/internal/wiring"
 )
 
 // identitySeparator mirrors the triage package's filename separator. A record
@@ -47,7 +48,10 @@ const identitySeparator = "--"
 // fail a scoped query. Root-scope callers pass nil, which reads and validates
 // every record in the project -- including one whose test case no longer exists,
 // so a corrupt orphan is reported rather than silently skipped.
-func scopedTriageRecords(projectRoot string, tcIDs []string) (map[string]map[string]*triage.Record, error) {
+// ENH-257: the value is a SLICE of records per (test case, framework) because a
+// pair may now hold a note for each run plus a no-run note. Consumers that need a
+// single note select it by run (the latest result's run, or an explicit --run).
+func scopedTriageRecords(projectRoot string, tcIDs []string) (map[string]map[string][]*triage.Record, error) {
 	refs, err := triage.ListAll(projectRoot)
 	if err != nil {
 		return nil, err
@@ -61,7 +65,7 @@ func scopedTriageRecords(projectRoot string, tcIDs []string) (map[string]map[str
 		}
 	}
 
-	out := make(map[string]map[string]*triage.Record)
+	out := make(map[string]map[string][]*triage.Record)
 	for _, ref := range refs {
 		if inScope != nil && longestScopedID(filepath.Base(ref.Path), inScope) == "" {
 			// Out of scope: never opened, so it cannot poison this query.
@@ -78,11 +82,23 @@ func scopedTriageRecords(projectRoot string, tcIDs []string) (map[string]map[str
 			continue
 		}
 		if out[rec.TestCaseID] == nil {
-			out[rec.TestCaseID] = make(map[string]*triage.Record)
+			out[rec.TestCaseID] = make(map[string][]*triage.Record)
 		}
-		out[rec.TestCaseID][rec.Framework] = rec
+		out[rec.TestCaseID][rec.Framework] = append(out[rec.TestCaseID][rec.Framework], rec)
 	}
 	return out, nil
+}
+
+// triageNoteForRun selects, from the notes a (test case, framework) holds, the one
+// for the given run (wantRun=="" selects the no-run note). Returns nil when there
+// is none. There is at most one note per run, so this is a lookup, not a choice.
+func triageNoteForRun(notes []*triage.Record, wantRun string) *triage.Record {
+	for _, rec := range notes {
+		if rec.Run == wantRun {
+			return rec
+		}
+	}
+	return nil
 }
 
 // longestScopedID returns the longest in-scope test case ID that base could
@@ -115,42 +131,63 @@ func longestScopedID(base string, inScope map[string]bool) string {
 //
 // Fail-closed like ListTriage: a malformed in-scope record fails the whole call
 // with its path, rather than being silently dropped.
-func activeTriageByTC(projectRoot string, tcIDs []string) (map[string]map[string]*triage.Record, error) {
+func activeTriageByTC(projectRoot string, tcIDs []string) (map[string]map[string][]*triage.Record, error) {
 	all, err := scopedTriageRecords(projectRoot, tcIDs)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]map[string]*triage.Record, len(all))
+	out := make(map[string]map[string][]*triage.Record, len(all))
 	for tc, byFramework := range all {
-		for fw, rec := range byFramework {
-			if rec.Status != triage.StatusActive {
-				continue
+		for fw, notes := range byFramework {
+			for _, rec := range notes {
+				if rec.Status != triage.StatusActive {
+					continue
+				}
+				if out[tc] == nil {
+					out[tc] = make(map[string][]*triage.Record)
+				}
+				out[tc][fw] = append(out[tc][fw], rec)
 			}
-			if out[tc] == nil {
-				out[tc] = make(map[string]*triage.Record)
-			}
-			out[tc][fw] = rec
 		}
 	}
 	return out, nil
 }
 
 // tcIsTriaged reports whether a test case counts once as triaged under a
-// framework selection (ENH-202 item 9):
+// framework selection (ENH-202 item 9), made run-aware by ENH-257 Decision 10 /
+// AC15. The decision of WHICH note (if any) applies to a (test case, framework) is
+// delegated to selectNoteForView, so the count agrees exactly with what the matching
+// status view would SHOW beside the result:
 //
-//   - defaultFramework == "" : any active classification makes it triaged.
-//   - defaultFramework != "" : only an active classification for that exact
-//     framework makes it triaged; a classification on another framework does
-//     not count.
-func tcIsTriaged(byFramework map[string]*triage.Record, defaultFramework string) bool {
+//   - a result is shown for the pair (overlay hit): the note for that result's run,
+//     or none -- strict run match;
+//   - plain status (strictRun == false) with no result shown: the no-run note or the
+//     sole note (REV-335 CLAUDE-001 -- this is the AC17 fallback, which is why a
+//     project that never used run names still counts its notes after a fresh clone or
+//     gtms reset, when .gtms/results is absent);
+//   - by-run status (strictRun == true) with no result under the run: nothing.
+//
+// byFramework holds only ACTIVE notes (activeTriageByTC), so a selected note is an
+// active one.
+//
+//   - defaultFramework == "" : triaged when any applicable framework qualifies.
+//   - defaultFramework != "" : only that framework is considered.
+func tcIsTriaged(byFramework map[string][]*triage.Record, defaultFramework string, overlay map[string]overlayHit, tcID string, strictRun bool) bool {
 	if len(byFramework) == 0 {
 		return false
 	}
-	if defaultFramework == "" {
-		return true
+	triagedForFramework := func(fw string) bool {
+		return selectNoteForView(byFramework[fw], overlay, tcID, fw, strictRun) != nil
 	}
-	_, ok := byFramework[defaultFramework]
-	return ok
+	if defaultFramework != "" {
+		return triagedForFramework(defaultFramework)
+	}
+	for fw := range byFramework {
+		if triagedForFramework(fw) {
+			return true
+		}
+	}
+	return false
 }
 
 // FolderTriagedCounts returns the per-folder count of test cases with at least
@@ -183,21 +220,57 @@ func FolderTriagedCounts(projectRoot, defaultFramework string) (map[string]int, 
 // folderTriagedCountsFromSpecs computes per-folder triaged counts from
 // already-resolved, proven specs, performing no identity resolution of its own.
 func folderTriagedCountsFromSpecs(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string) (map[string]int, error) {
-	// Root scope: nil means "read and validate every triage record", so a
-	// corrupt orphan is reported rather than skipped for having no test case.
-	byTC, err := activeTriageByTC(projectRoot, nil)
+	tcDir := layout.TestCasesDir(projectRoot)
+	// Root scope: triageScope nil means "read and validate every triage record", so a
+	// corrupt orphan anywhere fails the root summary (tc-9dcdb665 steps 6/7).
+	return folderTriagedCountsGrouped(projectRoot, testCases, defaultFramework,
+		func(tc testCaseFrontmatter) string { return deriveFolderName(tcDir, tc.SourceFile) }, nil)
+}
+
+// folderTriagedCountsGrouped is folderTriagedCountsFromSpecs with the grouping key
+// supplied by folderOf (BUG-251). A test case whose folderOf returns "" (the target
+// folder's own test case, in the subfolder summary) is skipped. triageScope bounds
+// which triage records are read and validated: nil reads every record (the root
+// summary, fail-closed on any malformed record anywhere), while the BUG-251 subfolder
+// summary passes the subtree's test-case IDs so a malformed record OUTSIDE the folder
+// does not fail a scoped view (tc-9dcdb665 steps 1/2) -- matching how the scoped
+// per-test-case --show-triage read has always bounded itself.
+func folderTriagedCountsGrouped(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string, folderOf func(testCaseFrontmatter) string, triageScope []string) (map[string]int, error) {
+	// triageScope nil validates every record (root); a non-nil scope validates only
+	// the named test cases' records, so a malformed record outside a BUG-251 subfolder
+	// view's subtree does not fail it (tc-9dcdb665).
+	byTC, err := activeTriageByTC(projectRoot, triageScope)
 	if err != nil {
 		return nil, err
 	}
+	// ENH-257 AC15: a test case counts as triaged only when the note belongs to the
+	// run of the result the view shows (the latest result overlay).
+	//
+	// REV-333 (CLAUDE-002): build the overlay TOLERANTLY. overlayForTriageRead turns
+	// a refused .gtms/results handoff into an IncompleteReadError, which would make
+	// root `gtms status --show-triage` fail outright -- a regression from the
+	// pre-ENH-257 behaviour, which rendered with diagnostics. The refusal is already
+	// surfaced (and the exit set) by the folder summary's own scan, so here we use the
+	// partial overlay from the single shared scanner and never fail on a refusal.
+	wiringByTC, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	overlay, _ := scanTerminalResults(projectRoot, wiringByTC)
 
-	tcDir := layout.TestCasesDir(projectRoot)
 	counts := make(map[string]int)
 	for _, tc := range testCases {
-		folder := deriveFolderName(tcDir, tc.SourceFile)
+		folder := folderOf(tc)
+		if folder == "" {
+			continue // BUG-251: the target folder's own test cases are not a subfolder row
+		}
 		if _, ok := counts[folder]; !ok {
 			counts[folder] = 0
 		}
-		if tcIsTriaged(byTC[tc.ID], defaultFramework) {
+		// Plain path: strictRun=false, so a project that never used run names still
+		// counts its notes when .gtms/results is absent (fresh clone / after reset),
+		// matching selectNoteForView's fallback (REV-335 CLAUDE-001 / AC17).
+		if tcIsTriaged(byTC[tc.ID], defaultFramework, overlay, tc.ID, false) {
 			counts[folder]++
 		}
 	}
@@ -220,22 +293,82 @@ func AttachTriageToEntries(projectRoot string, entries []PipelineEntry, triageVa
 	if err != nil {
 		return err
 	}
-	return attachTriageToEntries(projectRoot, entries, overlay, triageValues, filter, requestedFramework)
+	return attachTriageToEntries(projectRoot, entries, overlay, triageValues, filter, requestedFramework, false)
 }
 
 // AttachTriageToEntriesFromScan is AttachTriageToEntries for a command that already
 // scanned .gtms/results: diags comes from that scan, so the command scans once and its
 // refusals are the only ones to report (section 8, CODEX-006).
 func AttachTriageToEntriesFromScan(projectRoot string, entries []PipelineEntry, diags IdentityDiagnostics, triageValues map[string]string, filter string, requestedFramework string) error {
-	return attachTriageToEntries(projectRoot, entries, diags.resultsOverlay, triageValues, filter, requestedFramework)
+	return attachTriageToEntries(projectRoot, entries, diags.resultsOverlay, triageValues, filter, requestedFramework, false)
 }
 
-func attachTriageToEntries(projectRoot string, entries []PipelineEntry, overlay map[string]overlayHit, triageValues map[string]string, filter string, requestedFramework string) error {
+// AttachTriageToEntriesForRun is AttachTriageToEntries for the by-run view
+// (ENH-257 Decision 10): the overlay is the run's committed execution results, so
+// each entry carries the note for THAT run (and the comparison is against that
+// run's result). A note whose run is not this run is never attached.
+func AttachTriageToEntriesForRun(projectRoot string, entries []PipelineEntry, rr *RunRead, triageValues map[string]string, filter string, requestedFramework string) error {
+	// strictRun=true: a note is shown only beside an actual result under the run; a
+	// run with no result for the pair shows no note (AC12), never a fallback.
+	return attachTriageToEntries(projectRoot, entries, rr.overlay, triageValues, filter, requestedFramework, true)
+}
+
+// AttachTriageToDetailForRun is AttachTriageToDetail for the by-run detail view.
+func AttachTriageToDetailForRun(projectRoot string, detail *PipelineDetailEntry, rr *RunRead, triageValues map[string]string, filter string, requestedFramework string) error {
+	return attachTriageToDetail(projectRoot, detail, rr.overlay, triageValues, filter, requestedFramework, true)
+}
+
+// runFolderTriaged reports whether a test case counts as triaged in the by-run folder
+// summary (ENH-257 AC14): an active note exists for the run of the result the by-run
+// view shows, considering ONLY the currently-wired frameworks (plus manual when the
+// run holds a manual result) -- the same set the summary's carrier uses.
+//
+// REV-335 CODEX-004: restricting to the current frameworks is what stops a note plus a
+// HISTORICAL result for a removed framework from counting as triaged when the by-run
+// view shows no such framework. The match is strict (no fallback): status --run shows
+// a note only beside an actual result under the run.
+//
+// wiredRecs is the current wiring for the TC (recs[tc.ID]); overlay is the run overlay.
+func runFolderTriaged(notesByFw map[string][]*triage.Record, defaultFramework string, overlay map[string]overlayHit, tcID string, wiredRecs []*wiring.WiringRecord) bool {
+	if len(notesByFw) == 0 {
+		return false
+	}
+	current := make(map[string]bool, len(wiredRecs)+1)
+	for _, w := range wiredRecs {
+		current[w.Framework] = true
+	}
+	// manual is a current framework only when the run holds a manual result for the TC
+	// (the by-run manual row is driven by the run overlay).
+	if _, ok := overlay[overlayKey(tcID, "manual")]; ok {
+		current["manual"] = true
+	}
+	consider := func(fw string) bool {
+		if !current[fw] {
+			return false
+		}
+		hit, ok := overlay[overlayKey(tcID, fw)]
+		if !ok {
+			return false // strict: no result under the run for this framework
+		}
+		return triageNoteForRun(notesByFw[fw], hit.Run) != nil
+	}
+	if defaultFramework != "" {
+		return consider(defaultFramework)
+	}
+	for fw := range notesByFw {
+		if consider(fw) {
+			return true
+		}
+	}
+	return false
+}
+
+func attachTriageToEntries(projectRoot string, entries []PipelineEntry, overlay map[string]overlayHit, triageValues map[string]string, filter string, requestedFramework string, strictRun bool) error {
 	ids := make([]string, 0, len(entries))
 	for i := range entries {
 		ids = append(ids, entries[i].TestCaseID)
 	}
-	idx, err := buildFrameworkTriage(projectRoot, ids, overlay, triageValues, filter)
+	idx, err := buildFrameworkTriage(projectRoot, ids, overlay, triageValues, filter, strictRun)
 	if err != nil {
 		return err
 	}
@@ -271,7 +404,7 @@ func attachTriageToEntries(projectRoot string, entries []PipelineEntry, overlay 
 		// gone but the manual record remains, and attaching it here would let the
 		// selected wired framework inherit a manual classification (BUG-193 worktree review, 2026-09-13).
 		// Such a record stays framework-isolated and reachable via triage --show.
-		if !entries[i].Wired && !attachedManual && manualCarrierAllowed(requestedFramework) {
+		if !entries[i].Wired && !attachedManual && manualNoteSelectedByFilter(requestedFramework, entries[i].FilteredOut, entries[i].SelectedFramework) {
 			if mft := byFramework["manual"]; mft != nil {
 				entries[i].Triage = mft
 			}
@@ -287,20 +420,20 @@ func AttachTriageToDetail(projectRoot string, detail *PipelineDetailEntry, triag
 	if err != nil {
 		return err
 	}
-	return attachTriageToDetail(projectRoot, detail, overlay, triageValues, filter, requestedFramework)
+	return attachTriageToDetail(projectRoot, detail, overlay, triageValues, filter, requestedFramework, false)
 }
 
 // AttachTriageToDetailFromScan is AttachTriageToDetail for a command that already
 // scanned .gtms/results. See AttachTriageToEntriesFromScan.
 func AttachTriageToDetailFromScan(projectRoot string, detail *PipelineDetailEntry, diags IdentityDiagnostics, triageValues map[string]string, filter string, requestedFramework string) error {
-	return attachTriageToDetail(projectRoot, detail, diags.resultsOverlay, triageValues, filter, requestedFramework)
+	return attachTriageToDetail(projectRoot, detail, diags.resultsOverlay, triageValues, filter, requestedFramework, false)
 }
 
-func attachTriageToDetail(projectRoot string, detail *PipelineDetailEntry, overlay map[string]overlayHit, triageValues map[string]string, filter string, requestedFramework string) error {
+func attachTriageToDetail(projectRoot string, detail *PipelineDetailEntry, overlay map[string]overlayHit, triageValues map[string]string, filter string, requestedFramework string, strictRun bool) error {
 	if detail == nil {
 		return nil
 	}
-	idx, err := buildFrameworkTriage(projectRoot, []string{detail.TestCaseID}, overlay, triageValues, filter)
+	idx, err := buildFrameworkTriage(projectRoot, []string{detail.TestCaseID}, overlay, triageValues, filter, strictRun)
 	if err != nil {
 		return err
 	}
@@ -323,7 +456,7 @@ func attachTriageToDetail(projectRoot string, detail *PipelineDetailEntry, overl
 	}
 	// BUG-193: manual-only detail carries the manual triage at the test-case
 	// level (see AttachTriageToEntries for why the gate is !Wired).
-	if !detail.Wired && !attachedManual && manualCarrierAllowed(requestedFramework) {
+	if !detail.Wired && !attachedManual && manualNoteSelectedByFilter(requestedFramework, detail.FilteredOut, detail.SelectedFramework) {
 		if mft := byFramework["manual"]; mft != nil {
 			detail.Triage = mft
 		}
@@ -331,13 +464,24 @@ func attachTriageToDetail(projectRoot string, detail *PipelineDetailEntry, overl
 	return nil
 }
 
-// manualCarrierAllowed reports whether the BUG-193 entry-level manual triage
-// carrier may be attached under the given explicit --framework value: no
-// explicit framework, or explicitly "manual". Any other explicit framework is a
-// strict selection that must not fall back to the manual classification
+// manualNoteSelectedByFilter reports whether a manual-stored triage note on a manual-only test
+// case may attach at the test-case level under the given explicit --framework value. ENH-275
+// Decision 12 (TP-002): the note follows the RESULT the filter selects, not the note's stored
+// framework. With no explicit framework it attaches (BUG-193). Under a run-kind filter
+// (agent/manual) it attaches only when the row selects the manual result -- the manual-stored
+// prime-path result of the matching kind -- i.e. the row is not filtered out and the manual
+// framework is the selected one; so an agent's fail shows its note under --framework agent and
+// not under --framework manual. Under a script framework's filter the note never attaches
 // (ENH-082 strict contract; REV-170 CODEX-001).
-func manualCarrierAllowed(requestedFramework string) bool {
-	return requestedFramework == "" || requestedFramework == "manual"
+func manualNoteSelectedByFilter(requestedFramework string, filteredOut bool, selectedFramework string) bool {
+	switch requestedFramework {
+	case "":
+		return true
+	case "manual", "agent":
+		return !filteredOut && selectedFramework == "manual"
+	default:
+		return false
+	}
 }
 
 // overlayForTriageRead scans for a caller with no scan of its own. A refusal comes back
@@ -360,14 +504,21 @@ func overlayForTriageRead(projectRoot string) (map[string]overlayHit, error) {
 // cases into presentation objects keyed by tcID -> framework. It joins each record
 // with compareRawResult against the given overlay, so the result-changed comparison is
 // identical to the ENH-201 read surface, and it does not scan .gtms/results itself.
-func buildFrameworkTriage(projectRoot string, tcIDs []string, overlay map[string]overlayHit, triageValues map[string]string, filter string) (map[string]map[string]*FrameworkTriage, error) {
+func buildFrameworkTriage(projectRoot string, tcIDs []string, overlay map[string]overlayHit, triageValues map[string]string, filter string, strictRun bool) (map[string]map[string]*FrameworkTriage, error) {
 	all, err := scopedTriageRecords(projectRoot, tcIDs)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]map[string]*FrameworkTriage)
 	for tc, byFramework := range all {
-		for fw, rec := range byFramework {
+		for fw, notes := range byFramework {
+			// ENH-257 Decision 10: a note is shown only beside the result of its own
+			// run. The note to show is the one for the run of the result this view
+			// shows (overlay hit's run), or the no-run note when the result has none.
+			rec := selectNoteForView(notes, overlay, tc, fw, strictRun)
+			if rec == nil {
+				continue
+			}
 			if filter != "" {
 				// A value filter surfaces only active records that match it.
 				if rec.Status != triage.StatusActive || rec.Value != filter {
@@ -383,12 +534,36 @@ func buildFrameworkTriage(projectRoot string, tcIDs []string, overlay map[string
 	return out, nil
 }
 
+// selectNoteForView picks the single note to show beside a (test case, framework)
+// in a status view (ENH-257 Decision 10). When the view shows a result for the
+// pair (an overlay hit), the note is the one for that result's run (or the no-run
+// note when the result has no run), and nil when that run has no note -- no note
+// from another run is ever shown.
+//
+// strictRun is set for the by-run view (status --run): there a note shows only
+// beside an actual result under the run, so a missing hit means no note (AC12),
+// never a fallback. For plain status (strictRun=false), when the view shows no
+// result (a fresh clone or after gtms reset) the note falls back ONLY to a note
+// with NO run name (REV-336 CODEX-003 / AC17): a named-run note appears only beside
+// its own run's result, so with no result there is nothing it may be shown beside.
+// A lone named-run note therefore shows and counts nothing here.
+func selectNoteForView(notes []*triage.Record, overlay map[string]overlayHit, tcID, framework string, strictRun bool) *triage.Record {
+	if hit, ok := overlay[overlayKey(tcID, framework)]; ok {
+		return triageNoteForRun(notes, hit.Run)
+	}
+	if strictRun {
+		return nil
+	}
+	return triageNoteForRun(notes, "")
+}
+
 // frameworkTriageFromRecord builds the presentation object for one triage
 // record, joining it to the terminal-result overlay for the nullable
 // result-changed comparison and the raw latest result (renderer-only).
 func frameworkTriageFromRecord(rec *triage.Record, overlay map[string]overlayHit, triageValues map[string]string) *FrameworkTriage {
 	ft := &FrameworkTriage{
 		Value:        rec.Value,
+		Run:          rec.Run,
 		Status:       rec.Status,
 		Summary:      rec.Summary,
 		Defect:       rec.Defect,

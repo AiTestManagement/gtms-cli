@@ -74,7 +74,7 @@ func TestBUG209_StandaloneTriageAttachReportsRefusal(t *testing.T) {
 func TestBUG209_TriageValueScansOnce(t *testing.T) {
 	root := triageValueProject(t)
 	count := countScans(t)
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, 1, *count)
 }

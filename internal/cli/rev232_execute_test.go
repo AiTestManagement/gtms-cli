@@ -49,7 +49,7 @@ func runBulkWithFramework(t *testing.T, root, folder, framework string) (string,
 	cmd.SetContext(context.Background())
 	var err error
 	out := captureStderr(t, func() {
-		err = runBulkExecute(cmd, root, folder, "", "", "", framework, false, false, false, false)
+		err = runBulkExecute(cmd, root, folder, "", "", "", framework, false, false, false, false, "", false, false, "", false)
 	})
 	return out, err
 }

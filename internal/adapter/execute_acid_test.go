@@ -294,7 +294,7 @@ func TestExecuteAdapterAbstractionAcidTest(t *testing.T) {
 			if rc.Adapter == "" {
 				rc.Adapter = "mock-async"
 			}
-			err = WriteExecuteResultsFile(asyncRoot, asyncTask, rc)
+			_, err = WriteExecuteResultsFile(asyncRoot, asyncTask, rc, nil)
 			require.NoError(t, err)
 
 			// Verify task moved to complete.

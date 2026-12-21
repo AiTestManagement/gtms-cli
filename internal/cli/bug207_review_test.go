@@ -14,7 +14,7 @@ import (
 func TestBUG207_CLAUDE001_InitCTAUsesActiveParent(t *testing.T) {
 	t.Run("renamed parent", func(t *testing.T) {
 		out := captureStderr(t, func() {
-			formatInitOutput(t.TempDir(), "Renamed", "org/renamed", "manual",
+			formatInitOutput(t.TempDir(), "Renamed", "org/renamed", "manual", "", "",
 				&scaffold.Result{Parent: "testing"}, false)
 		})
 		assert.Contains(t, out, "paste testing/AGENTS-SNIPPET.md",
@@ -25,7 +25,7 @@ func TestBUG207_CLAUDE001_InitCTAUsesActiveParent(t *testing.T) {
 
 	t.Run("default layout", func(t *testing.T) {
 		out := captureStderr(t, func() {
-			formatInitOutput(t.TempDir(), "Default", "org/default", "manual",
+			formatInitOutput(t.TempDir(), "Default", "org/default", "manual", "", "",
 				&scaffold.Result{Parent: "gtms"}, false)
 		})
 		assert.Contains(t, out, "paste gtms/AGENTS-SNIPPET.md",
@@ -34,7 +34,7 @@ func TestBUG207_CLAUDE001_InitCTAUsesActiveParent(t *testing.T) {
 
 	t.Run("empty parent falls back to gtms", func(t *testing.T) {
 		out := captureStderr(t, func() {
-			formatInitOutput(t.TempDir(), "Fallback", "org/fallback", "manual",
+			formatInitOutput(t.TempDir(), "Fallback", "org/fallback", "manual", "", "",
 				&scaffold.Result{}, false)
 		})
 		assert.True(t, strings.Contains(out, "paste gtms/AGENTS-SNIPPET.md"),

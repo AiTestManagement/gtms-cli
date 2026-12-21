@@ -234,10 +234,11 @@ func TestENH188_CommandGate_FallbackPreservedForNonExecute(t *testing.T) {
 	assert.Equal(t, "pass", rc.Result)
 }
 
-// TestENH188_CompletedStamp pins the seventh owner approval: GTMS stamps
-// `completed` on a VALID TERMINAL Tier 2 execute contract only when the adapter
-// omitted it; an adapter-provided value is authoritative; it applies to
-// complete/pass, complete/skip and error-without-result; and it never rescues a
+// TestENH188_CompletedStamp pins the completed-stamp behaviour on a VALID TERMINAL
+// Tier 2 execute contract: GTMS stamps `completed` when the adapter omits it (complete/
+// pass, complete/skip, error-without-result), and -- under ENH-254 Decision 1, which
+// supersedes the earlier ENH-188 "adapter-provided completed is authoritative" rule --
+// REPLACES an adapter-provided completed with its own recorded time. It never rescues a
 // non-terminal contract.
 func TestENH188_CompletedStamp(t *testing.T) {
 	skipIfShort(t)
@@ -307,10 +308,14 @@ exit 0
 		assert.NotEmpty(t, rc.Completed)
 	})
 
-	t.Run("adapter_supplied_completed_is_authoritative", func(t *testing.T) {
+	t.Run("adapter_supplied_completed_is_replaced_by_gtms", func(t *testing.T) {
+		// ENH-254 Decision 1 supersedes the ENH-188 rule that an adapter-provided
+		// completed was authoritative: GTMS now owns completed on every execute
+		// contract and replaces whatever the adapter wrote with its own recorded time.
 		const supplied = "2020-01-02T03:04:05Z"
 		rc := run(t, terminalScript("complete", "pass", supplied))
-		assert.Equal(t, supplied, rc.Completed, "an adapter-provided completed must be left unchanged")
+		assert.NotEmpty(t, rc.Completed, "completed is still stamped")
+		assert.NotEqual(t, supplied, rc.Completed, "an adapter-provided completed must be replaced with GTMS's own time (ENH-254)")
 	})
 
 	t.Run("non_terminal_contract_is_not_rescued", func(t *testing.T) {

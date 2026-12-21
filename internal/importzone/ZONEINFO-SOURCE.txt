@@ -1,0 +1,30 @@
+zoneinfo.zip -- provenance and refresh
+=======================================
+
+What it is
+----------
+zoneinfo.zip is the IANA time zone database baked into the gtms binary with
+go:embed (see importzone.go). gtms import reads a zone named by import.timezone
+from this copy and nothing else -- never ZONEINFO or the machine's own zone
+files -- so a zone-less suite timestamp converts the same on every machine
+(BUG-248 Decision 9).
+
+Where this copy came from
+-------------------------
+It is a byte-for-byte copy of the IANA database that the Go toolchain ships at
+$(go env GOROOT)/lib/time/zoneinfo.zip.
+
+  Go toolchain : go1.26.0
+  Size         : 408125 bytes
+  Taken on     : 2026-12-05
+
+How to refresh it
+-----------------
+Refresh from the same Go toolchain used for the release build, then commit. From
+the repository root:
+
+  cp "$(go env GOROOT)/lib/time/zoneinfo.zip" internal/importzone/zoneinfo.zip
+
+After refreshing, update the three fields above (toolchain, size, date) to match
+the new copy. The file is pinned as binary in .gitattributes, so git never
+converts its bytes.

@@ -527,7 +527,7 @@ func TestInitOutputInventory(t *testing.T) {
 			require.NoError(t, err)
 			os.Stdout = w
 
-			formatInitOutput(root, "inventory-test", "org/inventory-test", preset, result, true)
+			formatInitOutput(root, "inventory-test", "org/inventory-test", preset, "", "", result, true)
 
 			w.Close()
 			os.Stdout = oldStdout

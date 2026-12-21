@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/aitestmanagement/gtms-cli/internal/reader"
 	targetpkg "github.com/aitestmanagement/gtms-cli/internal/target"
 )
 
@@ -41,7 +42,7 @@ func TestRunTriageList_WriteError_StillEmitsIdentityDiagnostics(t *testing.T) {
 		orig := os.Stdout
 		os.Stdout = ro
 		defer func() { os.Stdout = orig }()
-		runErr = runTriageList(root, false, targetpkg.Result{}, "", false, false, true)
+		runErr = runTriageList(root, false, targetpkg.Result{}, "", false, false, true, reader.TriageRunFilter{})
 	})
 
 	require.Error(t, runErr, "a failed list write must still exit non-zero")

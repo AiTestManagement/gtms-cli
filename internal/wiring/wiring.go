@@ -30,6 +30,7 @@ import (
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // PendingArtefactHash is the sentinel value written to artefact-hash by the
@@ -179,7 +180,7 @@ func Read(path string) (*WiringRecord, error) {
 	}
 	defer f.Close()
 
-	dec := yaml.NewDecoder(f)
+	dec := yamldecode.NewDecoder(f)
 	dec.KnownFields(true)
 
 	var rec WiringRecord

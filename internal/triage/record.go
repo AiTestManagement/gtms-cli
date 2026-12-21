@@ -26,6 +26,8 @@ import (
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
+	"github.com/aitestmanagement/gtms-cli/internal/runlabel"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // --- BUG-187: physical triage-store boundary -------------------------------
@@ -193,11 +195,27 @@ func readRegularEntry(path string) ([]byte, error) {
 
 // --- end BUG-187 boundary --------------------------------------------------
 
-// SchemaVersion is the only triage-record version this binary supports.
-const SchemaVersion = 1
+// SchemaVersion is the triage-record version this binary WRITES (ENH-257
+// Decision 2). A note written by this change carries version 2 and may carry a
+// run field.
+const SchemaVersion = 2
+
+// SchemaVersionLegacy is the pre-ENH-257 version. It is still READ: a version 1
+// file is a note with no run (ENH-257 Decision 3). GTMS never writes it.
+const SchemaVersionLegacy = 1
 
 // FileSuffix is the on-disk suffix for triage records.
 const FileSuffix = ".triage.yaml"
+
+// RunSubdir is the directory under the triage store that holds per-run notes
+// (ENH-257 Decision 1): a note for run <r> lives at
+// gtms/triage/by-run/<r>/{tc}--{framework}.triage.yaml, while a no-run note
+// keeps the pre-ENH-257 top-level path gtms/triage/{tc}--{framework}.triage.yaml
+// (so a version 1 file IS a no-run note in place, and writing or resolving a
+// no-run note replaces it). Run names cannot be parsed out of a flat filename
+// unambiguously (a run may contain hyphens and a test case ID may contain "--"),
+// so the run is a directory component, never a filename segment.
+const RunSubdir = "by-run"
 
 // Status values.
 const (
@@ -208,9 +226,14 @@ const (
 // Record is the on-disk triage schema. Field order here is the order
 // yaml.Marshal emits, which keeps the written file deterministic.
 type Record struct {
-	Version      int      `yaml:"version"`
-	TestCaseID   string   `yaml:"test_case_id"`
-	Framework    string   `yaml:"framework"`
+	Version    int    `yaml:"version"`
+	TestCaseID string `yaml:"test_case_id"`
+	Framework  string `yaml:"framework"`
+	// Run is the run this note explains (ENH-257). Empty for a note with no run
+	// name (the pre-ENH-257 behaviour), in which case it is omitted from the file.
+	// It is NEVER inferred from the snapshot: a version 1 file always reads as a
+	// no-run note (Decision 3).
+	Run          string   `yaml:"run,omitempty"`
 	Status       string   `yaml:"status"`
 	Value        string   `yaml:"value"`
 	Summary      string   `yaml:"summary,omitempty"`
@@ -256,6 +279,201 @@ func Path(projectRoot, testCaseID, framework string) (string, error) {
 		fmt.Sprintf("%s--%s%s", testCaseID, framework, FileSuffix)), nil
 }
 
+// PathForRun returns the absolute on-disk path for a triage record identified by
+// (testCaseID, framework, run). An empty run returns the no-run path (Path), so
+// callers can pass a run through without branching. A non-empty run returns the
+// per-run path gtms/triage/by-run/{run}/{tc}--{framework}.triage.yaml. The run is
+// validated as a filename component so a crafted run cannot escape the store; the
+// run-name rule itself (ENH-240) is enforced by the CLI before a record read.
+func PathForRun(projectRoot, testCaseID, framework, run string) (string, error) {
+	if run == "" {
+		return Path(projectRoot, testCaseID, framework)
+	}
+	if err := pathsafe.ValidateFilenameComponent(testCaseID, "test case ID"); err != nil {
+		return "", err
+	}
+	if err := pathsafe.ValidateFilenameComponent(framework, "framework"); err != nil {
+		return "", err
+	}
+	dir, err := canonicalRunDir(projectRoot, run)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s--%s%s", testCaseID, framework, FileSuffix)), nil
+}
+
+// canonicalRunDir returns the <store>/by-run/<encoded-run> directory for a run,
+// having PROVEN three things (REV-333):
+//
+//  1. CODEX-002: the run satisfies the ENH-240 run-name grammar. A directory whose
+//     name decodes to an invalid run must never be constructed or trusted, so the
+//     grammar is checked at every path-construction site, not only in the CLI.
+//  2. CLAUDE-003: the run is encoded to a directory component that round-trips on
+//     every platform for every name the grammar accepts (dots -> %2e), so a name
+//     containing ".." or ending in "." neither fails the filename check nor is
+//     silently rewritten by the OS.
+//  3. CLAUDE-001 / CODEX-001: the whole target is contained in the canonical TRIAGE
+//     STORE, not merely in the project root. ResolveUnderRoot resolves symlinks on
+//     the nearest existing ancestor and is rooted at storeDir, so a repository-carried
+//     symlink or junction at by-run or by-run/<run> that points ANYWHERE outside
+//     gtms/triage -- including another in-project folder -- returns the
+//     *PathSafetyError here, before any MkdirAll/CreateTemp/Rename. A record written
+//     outside the store would be rejected by every read (withinStore), so it must
+//     never be written there in the first place.
+//
+// It returns the LEXICAL dir (store + by-run + encoded run), not the EvalSymlinks
+// result, so runOfPath and the enumerators stay consistent with the written path
+// while an in-project store/by-run symlink alias is still followed by the OS.
+func canonicalRunDir(projectRoot, run string) (string, error) {
+	if err := runlabel.ValidateName(run); err != nil {
+		return "", err
+	}
+	enc := encodeRunDir(run)
+	if err := pathsafe.ValidateFilenameComponent(enc, "run"); err != nil {
+		return "", err
+	}
+	dir, err := storeDir(projectRoot)
+	if err != nil {
+		return "", err
+	}
+	lexical := filepath.Join(dir, RunSubdir, enc)
+	// CODEX-001 (cycle 4): the by-run container itself must be a REAL directory, checked
+	// with Lstat on the by-run component (which does NOT follow a link there) BEFORE any
+	// deeper check -- otherwise a by-run symlink pointing elsewhere inside the store is
+	// transparently followed when resolving the run leaf. Only the supported whole-store
+	// alias (gtms/triage) is allowed; by-run is not an alias point.
+	if rerr := requireRealDir(filepath.Join(dir, RunSubdir), "by-run directory"); rerr != nil {
+		return "", rerr
+	}
+	// CODEX-001 (cycle 2): the physical target must stay inside the canonical store,
+	// not merely the project. A link from by-run to another in-project folder is
+	// refused here.
+	if rerr := requireWithinStore(projectRoot, dir, lexical); rerr != nil {
+		return "", rerr
+	}
+	// CODEX-001 (cycle 3): the run directory itself must be a REAL directory, never a
+	// link to ANOTHER run directory (by-run/n24 -> n25). A not-yet-created run directory
+	// (ErrNotExist) is fine; MkdirAll creates it.
+	if rerr := requireRealDir(lexical, "run directory"); rerr != nil {
+		return "", rerr
+	}
+	return lexical, nil
+}
+
+// requireRealDir refuses path when it exists but is not a REAL directory -- a symlink,
+// junction, reparse point or any other non-directory entry (CODEX-001). A path that
+// does not exist yet (ErrNotExist) is allowed, because the caller creates it. Lstat
+// never follows a link at the final component, so a link is caught, not traversed.
+func requireRealDir(path, what string) error {
+	fi, lerr := os.Lstat(path)
+	if lerr != nil {
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("refusing triage %s %s: cannot determine what it is: %w",
+			what, pathsafe.SanitizeControlChars(path), lerr)
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
+		return fmt.Errorf("refusing triage %s %s: it is a %s, not a real directory",
+			what, pathsafe.SanitizeControlChars(path), describeMode(fi.Mode()))
+	}
+	return nil
+}
+
+// requireWithinStore proves that target, after symlink resolution, lies inside the
+// canonical triage store storeDirAbs (CODEX-001). It resolves through the PROJECT
+// ROOT (which exists even when gtms/triage does not yet), so a not-yet-created store
+// does not spuriously fail; a target that escapes the project returns the
+// *PathSafetyError from ResolveUnderRoot, and a target that stays in the project but
+// resolves outside gtms/triage (e.g. an in-project by-run link) is refused by name.
+func requireWithinStore(projectRoot, storeDirAbs, target string) error {
+	resolved, _, err := pathsafe.ResolveUnderRoot(pathsafe.CanonicalRoot(projectRoot), target)
+	if err != nil {
+		return err
+	}
+	if !pathsafe.IsWithinRoot(resolved, storeDirAbs) {
+		return fmt.Errorf("refusing triage path %s: it resolves outside the triage store %s",
+			pathsafe.SanitizeControlChars(target), pathsafe.SanitizeControlChars(storeDirAbs))
+	}
+	return nil
+}
+
+// reservedDeviceNames are the Windows reserved device names (case-insensitive). A
+// directory named exactly one of these, or one of these followed by a dot-suffix,
+// cannot be created on Windows (CODEX-002). The run grammar accepts all of them as a
+// first dot-segment, so the directory encoding must escape them.
+var reservedDeviceNames = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true,
+	"com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true,
+	"lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+}
+
+// isReservedDeviceName reports whether s is a Windows reserved device name
+// (case-insensitive). The run grammar is lower-case, but the check lower-cases
+// defensively.
+func isReservedDeviceName(s string) bool {
+	return reservedDeviceNames[strings.ToLower(s)]
+}
+
+// encodeRunDir maps a run name to a directory component that round-trips on every
+// platform for every name the ENH-240 run rule accepts, one-to-one (CLAUDE-003,
+// CODEX-002, CODEX-004):
+//
+//   - every "." becomes "%2e", so a name with ".." or a trailing "." is neither
+//     rejected as a path component nor silently rewritten by Windows;
+//   - a name whose first dot-segment is a Windows reserved device name (con, nul,
+//     aux, prn, com1-9, lpt1-9) is prefixed with "%", so the directory can be created
+//     on Windows.
+//
+// The run grammar has no "%" and its first character is a letter or digit, so an
+// encoded name never begins with "%" except for a reserved-escaped one, and never
+// contains a bare ".". decodeRunDir reverses it exactly, which makes the encoding a
+// canonical one-to-one map: encodeRunDir(decodeRunDir(name)) == name iff name is a
+// canonical encoding (the CODEX-004 listing guard relies on this).
+func encodeRunDir(run string) string {
+	enc := strings.ReplaceAll(run, ".", "%2e")
+	firstSeg := run
+	if i := strings.IndexByte(run, '.'); i >= 0 {
+		firstSeg = run[:i]
+	}
+	if isReservedDeviceName(firstSeg) {
+		enc = "%" + enc
+	}
+	return enc
+}
+
+// decodeRunDir reverses encodeRunDir. A single leading "%" is the reserved-device
+// escape (an encoded name otherwise starts with a letter or digit, never "%"); it is
+// stripped first, then every "%2e" becomes ".". The run is never PARSED out of the
+// directory name as an identity (CLAUDE-003): Read always confirms the decoded run
+// against the record body, which is authoritative.
+func decodeRunDir(name string) string {
+	if strings.HasPrefix(name, "%") && !strings.HasPrefix(name, "%2e") {
+		name = name[1:]
+	}
+	return strings.ReplaceAll(name, "%2e", ".")
+}
+
+// runOfPath returns the run a triage record path encodes by its LOCATION: the
+// (decoded) directory name when the path is gtms/triage/by-run/<run>/<leaf>, and ""
+// for a top-level (no-run) path. It decides the run purely from where the file sits,
+// so Read can prove the stored run agrees with its location. It never parses the
+// leaf filename.
+func runOfPath(projectRoot, path string) string {
+	dir, err := storeDir(projectRoot)
+	if err != nil {
+		return ""
+	}
+	parent := filepath.Dir(path)
+	grandparent := filepath.Dir(parent)
+	if filepath.Clean(grandparent) == filepath.Clean(filepath.Join(dir, RunSubdir)) {
+		return decodeRunDir(filepath.Base(parent))
+	}
+	return ""
+}
+
 // Write serialises rec to gtms/triage/{tc}--{framework}.triage.yaml atomically.
 //
 // The atomic pattern is copied deliberately from wiring.Write (ENH-200 item 3
@@ -269,11 +487,29 @@ func Write(projectRoot string, rec *Record) (string, error) {
 	if rec == nil {
 		return "", errors.New("triage record is required")
 	}
-	path, err := Path(projectRoot, rec.TestCaseID, rec.Framework)
+	// ENH-257 Decision 2: GTMS writes only the current version. Stamping here
+	// upgrades a version 1 record that was read (e.g. resolving a legacy no-run
+	// note) to version 2 in place, and keeps classify uniform.
+	rec.Version = SchemaVersion
+	path, err := PathForRun(projectRoot, rec.TestCaseID, rec.Framework, rec.Run)
 	if err != nil {
 		// Includes an escaped store directory (PathSafetyError): refuse BEFORE
 		// MkdirAll/CreateTemp/Rename, so nothing is created outside the project.
+		// Path also refuses a test case ID or framework that is not a valid
+		// filename component, so a record that cannot form a legal file name never
+		// reaches the writer (BUG-234 AC5).
 		return "", err
+	}
+
+	// BUG-234 (AC5): validate the record with the SAME rules Read enforces, before
+	// touching the filesystem, so GTMS never writes a record its own reader would
+	// refuse. The write and read sides used to disagree -- the writer produced
+	// records (empty snapshot.result) the reader then rejected. path is derived
+	// from rec's own TestCaseID/Framework, so the identity check always passes for
+	// a Write-produced record: Write cannot create a name/body mismatch. A refused
+	// record creates nothing (this precedes MkdirAll and CreateTemp).
+	if verr := rec.validate(path, pathsafe.SanitizeControlChars(path), rec.Run); verr != nil {
+		return "", verr
 	}
 
 	// BUG-187: never replace a non-regular existing entry. os.Lstat does not
@@ -388,22 +624,31 @@ func Read(projectRoot, path string) (*Record, error) {
 	// Version guard first: a wrong version must be reported as a version
 	// problem even if the rest of the record is otherwise malformed.
 	var probe versionProbe
-	if err := yaml.Unmarshal(data, &probe); err != nil {
+	if err := yamldecode.Unmarshal(data, &probe); err != nil {
 		return nil, fmt.Errorf("parsing triage record %s: %w", safePath, err)
 	}
+	// ENH-257 Decision 2/3: READ version 1 and version 2. A version 1 file is a
+	// no-run note; a version 2 file may carry a run. Any other version is refused,
+	// naming the supported set.
+	legacy := false
 	switch v := probe.Version.(type) {
 	case nil:
-		return nil, fmt.Errorf("triage record %s has no version; only version %d is supported", safePath, SchemaVersion)
+		return nil, fmt.Errorf("triage record %s has no version; only versions %d and %d are supported", safePath, SchemaVersionLegacy, SchemaVersion)
 	case int:
-		if v != SchemaVersion {
-			return nil, fmt.Errorf("triage record %s has unsupported version %d; only version %d is supported", safePath, v, SchemaVersion)
+		switch v {
+		case SchemaVersionLegacy:
+			legacy = true
+		case SchemaVersion:
+			// current
+		default:
+			return nil, fmt.Errorf("triage record %s has unsupported version %d; only versions %d and %d are supported", safePath, v, SchemaVersionLegacy, SchemaVersion)
 		}
 	default:
-		return nil, fmt.Errorf("triage record %s has malformed version %v; only version %d is supported", safePath, probe.Version, SchemaVersion)
+		return nil, fmt.Errorf("triage record %s has malformed version %v; only versions %d and %d are supported", safePath, probe.Version, SchemaVersionLegacy, SchemaVersion)
 	}
 
 	// Strict decode: an unrecognised field is a hard error naming the key.
-	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec := yamldecode.NewDecoder(strings.NewReader(string(data)))
 	dec.KnownFields(true)
 	var rec Record
 	if err := dec.Decode(&rec); err != nil {
@@ -426,7 +671,18 @@ func Read(projectRoot, path string) (*Record, error) {
 	// where the body carries '?' would compare EQUAL and be accepted. That
 	// silently weakened the ENH-201 identity invariant this boundary exists to
 	// protect. Decisions use raw bytes; only diagnostics are sanitized.
-	if err := rec.validate(path, safePath); err != nil {
+	// ENH-257 Decision 3: a version 1 file always reads as a note with no run.
+	// GTMS never infers the run from the snapshot, so any run a hand-edited v1
+	// file might carry is discarded here.
+	if legacy {
+		rec.Run = ""
+	}
+
+	// ENH-257: the stored run must agree with the file's LOCATION (the top level
+	// for a no-run note, by-run/<run>/ for a run note). This is the run-dimension
+	// twin of the leaf identity check inside validate.
+	expectedRun := runOfPath(projectRoot, path)
+	if err := rec.validate(path, safePath, expectedRun); err != nil {
 		return nil, err
 	}
 	return &rec, nil
@@ -443,8 +699,12 @@ var validResults = map[string]bool{
 // Every error names path so a malformed record fails loudly and locatably.
 // Timestamp strings stay opaque: a readable but unparseable classified_at or
 // resolved_at is NOT rejected here (ENH-201 item 10).
-func (r *Record) validate(path, displayPath string) error {
-	// Required non-empty fields.
+func (r *Record) validate(path, displayPath, expectedRun string) error {
+	// Required non-empty fields. snapshot.result is deliberately NOT in this list:
+	// an otherwise-valid record with an empty snapshot.result is the exact shape
+	// BUG-234 used to write (a run that errored with no result), and it gets its
+	// own deletable diagnostic as the final check below, distinct from the generic
+	// required-field message every other empty field keeps (Owner Decision 2, AC7).
 	required := []struct {
 		name string
 		val  string
@@ -455,7 +715,6 @@ func (r *Record) validate(path, displayPath string) error {
 		{"value", r.Value},
 		{"classified_at", r.ClassifiedAt},
 		{"snapshot.task", r.Snapshot.Task},
-		{"snapshot.result", r.Snapshot.Result},
 	}
 	for _, f := range required {
 		if strings.TrimSpace(f.val) == "" {
@@ -474,8 +733,10 @@ func (r *Record) validate(path, displayPath string) error {
 	}
 
 	// snapshot.result vocabulary (raw contract set); the echoed value is
-	// body-derived, so it is sanitized too.
-	if !validResults[r.Snapshot.Result] {
+	// body-derived, so it is sanitized too. Only a NON-EMPTY value is judged here:
+	// an empty snapshot.result is the BUG-234 shape and is handled by the final
+	// check below, so it does not fall into this generic vocabulary message.
+	if strings.TrimSpace(r.Snapshot.Result) != "" && !validResults[r.Snapshot.Result] {
 		return fmt.Errorf("malformed triage record %s: snapshot.result '%s' must be one of pass, fail, skip, error",
 			displayPath, pathsafe.SanitizeControlChars(r.Snapshot.Result))
 	}
@@ -513,6 +774,38 @@ func (r *Record) validate(path, displayPath string) error {
 			displayPath, pathsafe.SanitizeControlChars(r.TestCaseID),
 			pathsafe.SanitizeControlChars(r.Framework), wantBase)
 	}
+
+	// ENH-257 CODEX-002: a stored run must satisfy the ENH-240 run-name grammar. A
+	// hand-made note under by-run/<bad name>/ with a matching bad `run:` body would
+	// otherwise pass identity and location and be rewritable by --resolve. The run is
+	// body-derived, so it is sanitized for the diagnostic.
+	if strings.TrimSpace(r.Run) != "" && !runlabel.IsValidName(r.Run) {
+		return fmt.Errorf("malformed triage record %s: its run '%s' is not a valid run name (%s)",
+			displayPath, pathsafe.SanitizeControlChars(r.Run), runlabel.RuleText)
+	}
+
+	// ENH-257: the stored run must agree with the file's location. A note stored
+	// under by-run/<run>/ must carry run: <run>; a top-level note must carry no
+	// run. r.Run is body-derived, so it is sanitized for the diagnostic.
+	if r.Run != expectedRun {
+		return fmt.Errorf("malformed triage record %s: its run '%s' does not match its location (location implies run '%s')",
+			displayPath, pathsafe.SanitizeControlChars(r.Run), pathsafe.SanitizeControlChars(expectedRun))
+	}
+
+	// BUG-234 (Owner Decision 2, AC7): an empty snapshot.result reaches here only
+	// when the record is valid in EVERY other respect -- which is exactly the
+	// record this bug used to write for a run that errored with no result. Refuse
+	// it with advice to delete the named file. The advice is limited to this one
+	// shape on purpose: every other unreadable record (unsupported version,
+	// unknown field, another empty required field, a vocabulary or lifecycle
+	// error, an identity mismatch) is refused ABOVE and keeps its present
+	// diagnostic, because the reader refuses records it does not understand to
+	// protect them and must not tell a user to delete those. The token
+	// "snapshot.result" and the path are retained so a locatable-error assertion
+	// still passes.
+	if strings.TrimSpace(r.Snapshot.Result) == "" {
+		return fmt.Errorf("malformed triage record %s: its snapshot.result is empty. This record was written against a run that reported no result and cannot be read; delete the file to clear it.", displayPath)
+	}
 	return nil
 }
 
@@ -537,38 +830,126 @@ func ListForTC(projectRoot, testCaseID string) ([]TCRecordRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(dir)
+
+	prefix := testCaseID + "--"
+	// framesIn collects the (framework, run) candidate refs for this test case in
+	// one directory, by NAME only (BUG-187: a record-shaped directory is a
+	// candidate so Read refuses it by type, never vanishes from the listing). The
+	// framework is parsed given the KNOWN test case ID (TrimPrefix on the exact
+	// ID), so the "--" ambiguity does not arise here.
+	var out []TCRecordRef
+	framesIn := func(scanDir, run string) error {
+		entries, derr := os.ReadDir(scanDir)
+		if derr != nil {
+			if os.IsNotExist(derr) {
+				return nil
+			}
+			return fmt.Errorf("reading triage directory: %w", derr)
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, FileSuffix) || !strings.HasPrefix(name, prefix) {
+				continue
+			}
+			framework := strings.TrimSuffix(strings.TrimPrefix(name, prefix), FileSuffix)
+			if framework == "" {
+				continue
+			}
+			out = append(out, TCRecordRef{
+				Framework: framework,
+				Run:       run,
+				Path:      filepath.Join(scanDir, name),
+			})
+		}
+		return nil
+	}
+
+	if err := framesIn(dir, ""); err != nil {
+		return nil, err
+	}
+	// ENH-257: per-run notes live under by-run/<run>/. The on-disk subdir name is
+	// the ENCODED run (CLAUDE-003); the ref carries the DECODED run label, which Read
+	// then confirms against the record body.
+	runDirs, err := listRunDirs(projectRoot, dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rd := range runDirs {
+		if err := framesIn(filepath.Join(dir, RunSubdir, rd), decodeRunDir(rd)); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// listRunDirs returns the run-subdirectory names directly under <store>/by-run/.
+// A missing by-run directory returns no names and no error.
+//
+// REV-333 (CLAUDE-001 / BUG-187): the by-run container is first proven contained in
+// the canonical TRIAGE STORE (CODEX-001: not merely the project root), so a symlink
+// or junction at by-run that points anywhere outside gtms/triage -- including another
+// in-project folder -- is refused (the *PathSafetyError) rather than followed by
+// os.ReadDir. Each entry under by-run/ must then be a real directory: a symlink,
+// junction or any non-directory entry is refused LOUDLY by name, never silently
+// skipped -- a silently skipped run directory would make its notes vanish from every
+// listing, the one outcome this boundary must not have.
+//
+// REV-334 (CODEX-004): each entry name must also be a CANONICAL encoding -- equal to
+// encodeRunDir(decodeRunDir(name)). Otherwise a non-canonical directory (by-run/n.4)
+// and the canonical one (by-run/n%2e4) both decode to the same run, letting one
+// logical run hold two notes. A non-canonical name is refused by name; GTMS does not
+// migrate it.
+func listRunDirs(projectRoot, storeDirAbs string) ([]string, error) {
+	base := filepath.Join(storeDirAbs, RunSubdir)
+	// Prove the by-run container resolves inside the STORE before reading through it
+	// (CODEX-001). A missing by-run resolves to its existing ancestor and is not an
+	// escape; an in-project link that leaves gtms/triage is refused.
+	if rerr := requireWithinStore(projectRoot, storeDirAbs, base); rerr != nil {
+		return nil, rerr
+	}
+	// CODEX-001 (cycle 4): by-run itself must be a REAL directory, not a link pointing
+	// elsewhere inside the store that os.ReadDir would silently follow.
+	if rerr := requireRealDir(base, "by-run directory"); rerr != nil {
+		return nil, rerr
+	}
+	entries, err := os.ReadDir(base)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("reading triage directory: %w", err)
+		return nil, fmt.Errorf("reading triage run directory: %w", err)
 	}
-
-	prefix := testCaseID + "--"
-	var out []TCRecordRef
+	var out []string
 	for _, e := range entries {
-		// BUG-187: a directory is NOT skipped. Selection here is by NAME only, so
-		// an entry called tc-x--bats.triage.yaml is a candidate record whatever it
-		// physically is, and Read refuses it by type. Skipping directories made a
-		// forged directory with a record-shaped name VANISH from the listing --
-		// exit 0, no record, no diagnostic -- which is the one outcome this
-		// boundary must never produce. Refusing loudly beats disappearing quietly.
 		name := e.Name()
-		if !strings.HasSuffix(name, FileSuffix) {
-			continue
+		fi, lerr := os.Lstat(filepath.Join(base, name))
+		if lerr != nil {
+			return nil, fmt.Errorf("refusing triage run directory %s: cannot determine what it is: %w",
+				pathsafe.SanitizeControlChars(name), lerr)
 		}
-		if !strings.HasPrefix(name, prefix) {
+		// CLAUDE-001 (cycle 4): a plain regular file directly under by-run/ is incidental
+		// clutter (.DS_Store, Thumbs.db, desktop.ini) and is SKIPPED, not refused -- it
+		// cannot be a run directory and never carries notes, so refusing it would wedge
+		// every triage read. A symlink, junction, reparse point or other irregular entry
+		// is still refused loudly (it could be read THROUGH), and so is any other
+		// non-directory (a FIFO, socket or device).
+		switch {
+		case fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0:
+			return nil, fmt.Errorf("refusing triage entry %s under %s: it is a %s, not a run directory; GTMS will not read through it",
+				pathsafe.SanitizeControlChars(name), RunSubdir, describeMode(fi.Mode()))
+		case fi.Mode().IsRegular():
 			continue
+		case !fi.IsDir():
+			return nil, fmt.Errorf("refusing triage entry %s under %s: it is a %s, not a run directory; GTMS will not read through it",
+				pathsafe.SanitizeControlChars(name), RunSubdir, describeMode(fi.Mode()))
 		}
-		framework := strings.TrimSuffix(strings.TrimPrefix(name, prefix), FileSuffix)
-		if framework == "" {
-			continue
+		// CODEX-004: the directory name must be the canonical encoding of its run, so
+		// two spellings of one run (by-run/n.4 and by-run/n%2e4) cannot coexist.
+		if name != encodeRunDir(decodeRunDir(name)) {
+			return nil, fmt.Errorf("refusing triage run directory %s under %s: it is not the canonical encoding of run %q; GTMS will not read it",
+				pathsafe.SanitizeControlChars(name), RunSubdir, pathsafe.SanitizeControlChars(decodeRunDir(name)))
 		}
-		out = append(out, TCRecordRef{
-			Framework: framework,
-			Path:      filepath.Join(dir, name),
-		})
+		out = append(out, name)
 	}
 	return out, nil
 }
@@ -576,6 +957,7 @@ func ListForTC(projectRoot, testCaseID string) ([]TCRecordRef, error) {
 // TCRecordRef locates one triage record for a test case without reading it.
 type TCRecordRef struct {
 	Framework string
+	Run       string // ENH-257: "" for a no-run note, else the by-run subdir name
 	Path      string
 }
 
@@ -629,6 +1011,28 @@ func ListAll(projectRoot string) ([]RecordRef, error) {
 			continue
 		}
 		out = append(out, RecordRef{Path: filepath.Join(dir, e.Name())})
+	}
+	// ENH-257: include every per-run note under by-run/<run>/. The same
+	// record-shaped-entry refusal applies at the file level inside each run dir.
+	runDirs, err := listRunDirs(projectRoot, dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rd := range runDirs {
+		runPath := filepath.Join(dir, RunSubdir, rd)
+		rentries, rerr := os.ReadDir(runPath)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				continue
+			}
+			return nil, fmt.Errorf("reading triage run directory: %w", rerr)
+		}
+		for _, e := range rentries {
+			if !strings.HasSuffix(e.Name(), FileSuffix) {
+				continue
+			}
+			out = append(out, RecordRef{Path: filepath.Join(runPath, e.Name())})
+		}
 	}
 	return out, nil
 }

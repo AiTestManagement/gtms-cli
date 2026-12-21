@@ -649,3 +649,70 @@ func TestFindParentDir_D10_SymlinkRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Symlink sentinel")
 }
+
+// TestResolveImportTimezone covers the BUG-248 Decision 4 setting-value table at the
+// config layer. Values that are a plain string -- including ones that are not real
+// zones -- pass here as a candidate name (the importer rejects an unknown name when
+// it loads the built-in zone data); a list, a mapping, a null value, an empty
+// string, and a non-string scalar fail here, naming import.timezone.
+func TestResolveImportTimezone(t *testing.T) {
+	base := "project:\n  name: p\n  repo: o/r\n"
+	load := func(t *testing.T, body string) *Config {
+		t.Helper()
+		cfg, err := LoadFromBytes([]byte(base + body))
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("no import block", func(t *testing.T) {
+		name, present, err := load(t, "").ResolveImportTimezone()
+		require.NoError(t, err)
+		assert.False(t, present)
+		assert.Empty(t, name)
+	})
+
+	t.Run("absent timezone key", func(t *testing.T) {
+		name, present, err := load(t, "import:\n  id-property:\n    fx: gtms\n").ResolveImportTimezone()
+		require.NoError(t, err)
+		assert.False(t, present)
+		assert.Empty(t, name)
+	})
+
+	// Plain-string candidates: present, returned verbatim, no error here.
+	for _, v := range []string{"Europe/London", "UTC", "Local", "+01:00", "Europe/Atlantis", "europe/london"} {
+		v := v
+		t.Run("string candidate "+v, func(t *testing.T) {
+			name, present, err := load(t, "import:\n  timezone: \""+v+"\"\n").ResolveImportTimezone()
+			require.NoError(t, err)
+			assert.True(t, present)
+			assert.Equal(t, v, name)
+		})
+	}
+
+	// Values that fail the shape/type check here, naming the setting.
+	badNoValue := map[string]string{
+		"empty string": "import:\n  timezone: \"\"\n",
+		"null value":   "import:\n  timezone:\n",
+		"a list":       "import:\n  timezone:\n    - Europe/London\n",
+		"a mapping":    "import:\n  timezone:\n    name: Europe/London\n",
+	}
+	for label, body := range badNoValue {
+		label, body := label, body
+		t.Run("rejected "+label, func(t *testing.T) {
+			_, _, err := load(t, body).ResolveImportTimezone()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "import.timezone")
+		})
+	}
+
+	// Non-string scalars fail here AND the message carries the value (AC12 items 5, 6).
+	for label, v := range map[string]string{"a bool": "true", "an int": "123"} {
+		label, v := label, v
+		t.Run("rejected "+label, func(t *testing.T) {
+			_, _, err := load(t, "import:\n  timezone: "+v+"\n").ResolveImportTimezone()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "import.timezone")
+			assert.Contains(t, err.Error(), v)
+		})
+	}
+}

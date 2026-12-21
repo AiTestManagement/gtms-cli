@@ -131,7 +131,7 @@ func TestBUG206_ManualOnly_RecordedOutcomes(t *testing.T) {
 			mrow := bug206ManualRow(t, me.Frameworks)
 			assert.Equal(t, c.wantResult, mrow.LastResultHere)
 			assert.Equal(t, c.wantStatus, mrow.LastStatusHere)
-			assert.Equal(t, "recorded", me.ManualCoverage)
+			assert.Equal(t, "filled", me.ManualCoverage) // ENH-253: typed in, no execution record
 			assert.Equal(t, c.wantResult, me.LastResult)
 			assert.Empty(t, me.SelectedFramework)
 		})

@@ -80,8 +80,8 @@ func assertLayoutRelativeQuarantine(t *testing.T, res *InvokeResult) {
 	// Producer recognition: the shipped built-in template is named, with the preset refresh.
 	assert.Contains(t, res.Summary, staleTemplateRel,
 		"the stale header must be attributed to the shipped built-in template")
-	assert.Contains(t, res.Summary, "gtms init --force --preset",
-		"a shipped producer must get the preset refresh command, not the custom-adapter text")
+	assert.Contains(t, res.Summary, "gtms init --force to refresh",
+		"a shipped producer must get the bare init-force refresh command (ENH-237 OD5), not the custom-adapter text")
 }
 
 // TestBUG203_R4_SymlinkedRoot_ReportsLayoutRelativePath (Unix only): the project is reached
@@ -129,7 +129,7 @@ func TestBUG203_R4_ProducerRecognition_ResolvedTemplateUnderSymlinkedRoot(t *tes
 		t.Run(name, func(t *testing.T) {
 			hint := staleScaffoldProducerHint(resolved, &AdapterContext{TemplateFile: tf}, link, staleViolation())
 			assert.Contains(t, hint, "produced by "+staleTemplateRel+".")
-			assert.Contains(t, hint, "gtms init --force --preset")
+			assert.Contains(t, hint, "gtms init --force to refresh")
 		})
 	}
 }
@@ -166,8 +166,8 @@ func TestBUG203_R4_RenamedParent_HintRecommendsInitForce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			hint := staleScaffoldProducerHint(tc.resolved, tc.ac, root, staleViolation())
 			assert.Contains(t, hint, tc.producer, "the producer is still named")
-			assert.Contains(t, hint, "gtms init --force --preset",
-				"a renamed-parent project now gets the normal preset-refresh command")
+			assert.Contains(t, hint, "gtms init --force to refresh",
+				"a renamed-parent project now gets the normal bare init-force refresh command (ENH-237 OD5)")
 			assert.NotContains(t, hint, "BUG-207", "no user-facing hint may name the internal record id (ENH-214)")
 			assert.NotContains(t, hint, "in an empty folder", "the manual copy workaround is retired")
 			assert.NotContains(t, hint, "GTMS folder was renamed", "the renamed-folder limitation text is retired")
@@ -210,7 +210,7 @@ func TestBUG203_R4_RenamedParent_InitForceRefreshMakesCreateSucceed(t *testing.T
 	first := invokeBuiltinManualCreate(t, root, "workaround")
 	require.Equal(t, "error", first.Status)
 	assert.Contains(t, first.Summary, "testing/test/templates/manual-testcase.template.md")
-	assert.Contains(t, first.Summary, "gtms init --force --preset")
+	assert.Contains(t, first.Summary, "gtms init --force to refresh")
 	assert.NotContains(t, first.Summary, "BUG-207")
 
 	// 2. Automatic route: gtms init --force --preset manual refreshes the renamed folder

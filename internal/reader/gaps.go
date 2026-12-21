@@ -1,6 +1,7 @@
 package reader
 
 import (
+	"fmt"
 	"sort"
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
@@ -63,6 +64,17 @@ func GapsWithDiagnostics(projectRoot string, scope *ScopeInfo, defaultFramework 
 	}
 	diags.addResultsRefusals(refusals)
 
+	// ENH-253: the four-valued recording state per prime-path result file, so
+	// gaps' manual_coverage agrees with status and map and never calls a typed-in
+	// result recorded (Decision 4 / AC17). CODEX-002 (REV-397): scoped to the
+	// resolved test cases so a scoped gaps view opens no record of an unrelated
+	// folder; one listing, in-view only.
+	manualStates := manualStateByTC(projectRoot, tcIDSet(testCases))
+	// ENH-252: the live prime-path result files, so the drift category can mark a
+	// recorded result whose spec was edited after it was recorded (test_case_hash vs
+	// current spec). Read once; keyed by test case.
+	manuals := scanManualByTC(projectRoot)
+
 	report := &GapReport{
 		TotalTestCases: len(testCases),
 	}
@@ -99,7 +111,7 @@ func GapsWithDiagnostics(projectRoot string, scope *ScopeInfo, defaultFramework 
 			report.NoAutomation = append(report.NoAutomation, GapEntry{
 				ID:             tc.ID,
 				Title:          tc.Title,
-				ManualCoverage: deriveManualCoverage(autoRecords[tc.ID]),
+				ManualCoverage: manualStates[tc.ID], // ENH-253: the four-valued state (AC17)
 			})
 		}
 	}
@@ -150,6 +162,14 @@ func GapsWithDiagnostics(projectRoot string, scope *ScopeInfo, defaultFramework 
 		if selected.Framework == "manual" {
 			if readManualDriftDiagnostics(projectRoot, selected).DriftDetected {
 				sawDrift = true
+			} else if manualStates[tc.ID] == ManualStateRecorded {
+				// ENH-252: a recorded result whose spec was edited after it was
+				// recorded. Only when the file carries no execute-time drift (above),
+				// so a result with both kinds is still listed once (AC7 / Decision 4).
+				if mr := manuals[tc.ID]; mr != nil &&
+					specChangedSinceRecorded(tc.SourceFile, mr.TestCaseHash) {
+					sawDrift = true
+				}
 			}
 		}
 
@@ -250,6 +270,17 @@ func GapsWithDiagnostics(projectRoot string, scope *ScopeInfo, defaultFramework 
 	if atErr != nil {
 		return nil, IdentityDiagnostics{}, atErr
 	}
+	// ENH-257 AC15: a failing result counts as triaged only when an active note
+	// exists for the RUN of that failing result. The latest-result overlay carries
+	// each result's run.
+	//
+	// REV-334 (CLAUDE-001 / CODEX-003): build the overlay TOLERANTLY from the shared
+	// scanner (partial overlay), not overlayForTriageRead -- which turns one refused
+	// handoff into an IncompleteReadError and, via the old empty-map fallback, made
+	// `gtms gaps` count every failing test as untriaged. The refusal is already
+	// reported through the autoRecords scan's diagnostics (exit 1); here the partial
+	// overlay keeps a failing test with a note for its run counted as triaged.
+	triageOverlay, _ := scanTerminalResults(projectRoot, wiringByTC)
 	for _, e := range report.CurrentlyFailing {
 		byFramework := activeTriage[e.ID]
 		failingTriaged := false
@@ -261,7 +292,11 @@ func GapsWithDiagnostics(projectRoot string, scope *ScopeInfo, defaultFramework 
 				continue
 			}
 			if byFramework != nil {
-				if _, ok := byFramework[ar.Framework]; ok {
+				hit, ok := triageOverlay[overlayKey(e.ID, ar.Framework)]
+				if !ok {
+					continue
+				}
+				if triageNoteForRun(byFramework[ar.Framework], hit.Run) != nil {
 					failingTriaged = true
 					break
 				}
@@ -361,6 +396,16 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 	}
 	diags.addResultsRefusals(refusals)
 
+	// ENH-253: the four-valued recording state per prime-path result file, so the
+	// gaps summary counts by state (manual_recorded only when truly recorded, plus
+	// manual_filled / manual_unknown) exactly as the status summary does (Decision 4).
+	// CODEX-002 (REV-397): scoped to the resolved test cases -- one listing, in-view only.
+	manualStates := manualStateByTC(projectRoot, tcIDSet(testCases))
+	// ENH-252: live prime-path result files, so the per-folder drift count agrees with
+	// the drift list and the status/map rows for a recorded result whose spec changed
+	// after it was recorded.
+	manuals := scanManualByTC(projectRoot)
+
 	// ENH-202: shared triage-record enumeration (active only) for the folder-wide
 	// triaged/untriaged partition. Reuses the ENH-201 machinery (triage.ListAll
 	// + triage.Read via activeTriageByTC); no second triage-directory scan.
@@ -370,6 +415,18 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
 	}
+	// ENH-257 AC15: triaged counts only when the note belongs to the run of the
+	// result the view shows (the latest-result overlay).
+	//
+	// REV-334 (CLAUDE-001 / CODEX-003): build the overlay TOLERANTLY from the shared
+	// scanner (partial overlay), not overlayForTriageRead, so one refused handoff does
+	// not collapse the gaps folder summary's TRIAGED count to 0. The refusal is already
+	// reported through the automation-record scan's diagnostics (exit 1).
+	triageWiring, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	triageOverlay, _ := scanTerminalResults(projectRoot, triageWiring)
 
 	tcDir := layout.TestCasesDir(projectRoot)
 
@@ -385,6 +442,9 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 		// ENH-134: manual-coverage sub-state counts.
 		manualPrepared int
 		manualRecorded int
+		// ENH-253: the two new recording-state counts.
+		manualFilled  int
+		manualUnknown int
 		// ENH-117: count of TCs with stale testcase-hash.
 		staleTestCaseHash int
 		// BUG-079: count of TCs with drift-detected: true in their manual result file.
@@ -407,20 +467,26 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 		// execution result and framework gating below. A TC with one or more
 		// applicable active classifications counts once as triaged (resolved
 		// records are not active); framework-aware when --framework is set.
-		if tcIsTriaged(activeTriage[tc.ID], defaultFramework) {
+		// Plain (not by-run) gaps summary: strictRun=false, so the fallback to a
+		// no-run / sole note applies when no result is shown (REV-335 CLAUDE-001).
+		if tcIsTriaged(activeTriage[tc.ID], defaultFramework, triageOverlay, tc.ID, false) {
 			acc.triaged++
 		}
 
 		records := autoRecords[tc.ID]
 
-		// ENH-134: manual-coverage sub-state counts derived from ALL records,
-		// before framework filtering.
-		mc := deriveManualCoverage(records)
-		switch mc {
-		case "prepared":
+		// ENH-253: manual-coverage sub-state counts follow the four-valued recording
+		// state (replacing deriveManualCoverage) so gaps, status and map never disagree
+		// about one result file (Decision 4 / AC17).
+		switch manualStates[tc.ID] {
+		case ManualStatePrepared:
 			acc.manualPrepared++
-		case "recorded":
+		case ManualStateRecorded:
 			acc.manualRecorded++
+		case ManualStateFilled:
+			acc.manualFilled++
+		case ManualStateUnknown:
+			acc.manualUnknown++
 		}
 
 		// BUG-086: drift uses the selected-record rule, not the all-records
@@ -433,6 +499,15 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 		selected := selectAutomationRecord(records, defaultFramework, false)
 		driftOnSelected := selected.Framework == "manual" &&
 			readManualDriftDiagnostics(projectRoot, selected).DriftDetected
+		// ENH-252: a recorded result whose spec was edited after it was recorded also
+		// counts as drift, when the file carries no execute-time drift (Decision 4).
+		if selected.Framework == "manual" && !driftOnSelected &&
+			manualStates[tc.ID] == ManualStateRecorded {
+			if mr := manuals[tc.ID]; mr != nil &&
+				specChangedSinceRecorded(tc.SourceFile, mr.TestCaseHash) {
+				driftOnSelected = true
+			}
+		}
 
 		// Framework gating.
 		// With --framework: skip the TC entirely if no record matches that
@@ -525,6 +600,8 @@ func GapsFolderSummaryWithDiagnostics(projectRoot string, defaultFramework strin
 			FrameworkMismatch: acc.frameworkMismatch,
 			ManualPrepared:    acc.manualPrepared,
 			ManualRecorded:    acc.manualRecorded,
+			ManualFilled:      acc.manualFilled,
+			ManualUnknown:     acc.manualUnknown,
 			StaleTestCaseHash: acc.staleTestCaseHash,
 			DriftDetected:     acc.driftDetected,
 			// ENH-202: Triaged + Untriaged == Created for every folder row.

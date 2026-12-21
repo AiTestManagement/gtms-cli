@@ -307,7 +307,10 @@ func TestSanitizeForError_ReplacesControlChars(t *testing.T) {
 	assert.NotContains(t, result, "\x00")
 	assert.NotContains(t, result, "\x1f")
 	assert.NotContains(t, result, "\x7f")
-	assert.Contains(t, result, "?")
+	// BUG-192 Owner Decision 4: control characters render as <U+XXXX>, never raw.
+	assert.Contains(t, result, "<U+0000>")
+	assert.Contains(t, result, "<U+001F>")
+	assert.Contains(t, result, "<U+007F>")
 }
 
 // --- Name argument validation tests (REV-061) ---

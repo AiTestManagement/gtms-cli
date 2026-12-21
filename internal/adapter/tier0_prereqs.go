@@ -21,8 +21,13 @@ import (
 // Order matters: an unsupported framework can never be made to work by adding
 // an execute adapter, so the support failure must win. CheckTier0AutomatePrereqs
 // centralises exactly that ordering so the bulk automate CLI can validate ONCE
-// before iterating and produce the SAME diagnostic the single-TC invoke would,
-// without the CLI knowing anything about adapter tiers.
+// before iterating and produce the SAME terminal diagnostic the single-TC invoke
+// surfaces, without the CLI knowing anything about adapter tiers. "Same" means
+// the same terminal diagnostic only: the bulk pre-flight writes nothing, while
+// the single-TC form invokes and leaves one error task + one error result
+// contract (BUG-171 missing-runner and BUG-183 unsupported-framework alike).
+// The single-TC CLI recognises both typed errors below and renders each exactly
+// as this pre-flight does (internal/cli/automate.go).
 
 // UnsupportedAutomateFrameworkError is returned when the requested framework
 // has no registered automate support. Its message is byte-identical to the

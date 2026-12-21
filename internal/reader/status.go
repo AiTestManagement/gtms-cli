@@ -9,12 +9,14 @@ import (
 	"strings"
 
 	"github.com/adrg/frontmatter"
-	"gopkg.in/yaml.v3"
 
+	"github.com/aitestmanagement/gtms-cli/internal/evidence"
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pipeline"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
+	"github.com/aitestmanagement/gtms-cli/internal/triage"
 	"github.com/aitestmanagement/gtms-cli/internal/wiring"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // PipelineStatus returns the pipeline status of test cases in the project.
@@ -78,9 +80,12 @@ func PipelineStatusWithDiagnostics(projectRoot string, scope *ScopeInfo, default
 		return nil, IdentityDiagnostics{}, fmt.Errorf("scanning tasks: %w", err)
 	}
 
+	// ENH-170 (peer-review advisory): list gtms/execution once per command and reuse
+	// it for every test case's prime-path match, instead of listing it per test case.
+	primeIdx := newPrimeRecordIndex(projectRoot)
 	entries := make([]PipelineEntry, 0, len(testCases))
 	for _, tc := range testCases {
-		entry := buildPipelineEntry(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], defaultFramework, strictFramework)
+		entry := buildPipelineEntry(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], defaultFramework, strictFramework, false, primeIdx)
 		applyTaskStatus(&entry, tasks)
 		entries = append(entries, entry)
 	}
@@ -90,6 +95,42 @@ func PipelineStatusWithDiagnostics(projectRoot string, scope *ScopeInfo, default
 		return entries[i].TestCaseID < entries[j].TestCaseID
 	})
 
+	return entries, diags, nil
+}
+
+// PipelineStatusForRun is PipelineStatusWithDiagnostics for a by-run view
+// (ENH-243). Every result comes from the committed execution records (rr, built
+// by LoadRunResults) instead of the .gtms/results handoff overlay, the manual
+// result file is not read, and no task scan is consulted -- a task in progress
+// is not a finished result under the run, so its test case shows as "not run"
+// (Owner Decisions 2 and 5). Identity diagnostics (ADR-024) are still surfaced.
+func PipelineStatusForRun(projectRoot string, scope *ScopeInfo, defaultFramework string, strictFramework bool, rr *RunRead) ([]PipelineEntry, IdentityDiagnostics, error) {
+	snap, err := testcase.NewSnapshot(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, err
+	}
+	testCases, diags, err := resolveScopedSpecs(snap, projectRoot, scope)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, err
+	}
+	wiringByTC, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	// ENH-243 (CLAUDE-002): the manual FILE gives the automate/create state, which
+	// --run leaves unchanged (Owner Decision 7); buildPipelineEntry in runMode takes
+	// only the result fields from the run overlay. A primed-but-not-run-this-run
+	// manual test case therefore stays "manual" with its coverage, not "none".
+	manuals := scanManualByTC(projectRoot)
+
+	entries := make([]PipelineEntry, 0, len(testCases))
+	for _, tc := range testCases {
+		entry := buildPipelineEntry(projectRoot, tc, wiringByTC[tc.ID], rr.overlay, manuals[tc.ID], defaultFramework, strictFramework, true)
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].TestCaseID < entries[j].TestCaseID
+	})
 	return entries, diags, nil
 }
 
@@ -142,22 +183,286 @@ func PipelineFolderSummaryWithDiagnostics(projectRoot string, defaultFramework s
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
 	}
-	entries, refusals, err := folderSummaryFromSpecs(projectRoot, testCases, defaultFramework)
+	// ENH-275: with no --framework filter the counts are kind-blind, so the carrier path is
+	// kept unchanged and the folder summary reads no gtms/execution record (BUG-253 AC18).
+	// Under ANY explicit filter -- a run-kind word OR a script framework's name -- the summary
+	// must count exactly what the rows show (Decision 14): a script filter excludes prime-path
+	// results and their in-flight tasks and manual coverage (CLAUDE-001/PEER-002), and a
+	// run-kind filter selects by kind. Both route through the per-test-case entries, reading
+	// gtms/execution at most once per operation (Decision 15, AC18).
+	if defaultFramework == "" {
+		entries, refusals, err := folderSummaryFromSpecs(projectRoot, testCases, defaultFramework)
+		diags.addResultsRefusals(refusals)
+		if err != nil {
+			return nil, IdentityDiagnostics{}, err
+		}
+		if withTriage {
+			counts, cErr := folderTriagedCountsFromSpecs(projectRoot, testCases, defaultFramework)
+			if cErr != nil {
+				return nil, IdentityDiagnostics{}, cErr
+			}
+			for i := range entries {
+				c := counts[entries[i].Folder]
+				entries[i].Triaged = &c
+			}
+		}
+		return entries, diags, nil
+	}
+
+	// Run-kind filter: count what the rows show. Build the per-test-case filtered entries
+	// once (through one shared gtms/execution index, AC18) and aggregate from them, so the
+	// summary and the rows agree under the filter (Decision 14).
+	entriesByID, manuals, refusals, err := buildSummaryEntries(projectRoot, testCases, defaultFramework, false)
 	diags.addResultsRefusals(refusals)
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
 	}
+	tcDir := layout.TestCasesDir(projectRoot)
+	folderOf := func(tc testCaseFrontmatter) string { return deriveFolderName(tcDir, tc.SourceFile) }
+	var tri *folderTriageInputs
 	if withTriage {
-		counts, cErr := folderTriagedCountsFromSpecs(projectRoot, testCases, defaultFramework)
-		if cErr != nil {
-			return nil, IdentityDiagnostics{}, cErr
+		byTC, aerr := activeTriageByTC(projectRoot, nil)
+		if aerr != nil {
+			return nil, IdentityDiagnostics{}, aerr
 		}
-		for i := range entries {
-			c := counts[entries[i].Folder]
-			entries[i].Triaged = &c
+		wiringByTC, werr := wiringScan(projectRoot)
+		if werr != nil {
+			return nil, IdentityDiagnostics{}, fmt.Errorf("scanning wiring records: %w", werr)
+		}
+		overlay, _ := scanTerminalResults(projectRoot, wiringByTC)
+		tri = &folderTriageInputs{byTC: byTC, overlay: overlay, strictRun: false}
+	}
+	entries := folderCountsFromEntries(testCases, entriesByID, manuals, defaultFramework, folderOf, tri)
+	return entries, diags, nil
+}
+
+// buildSummaryEntries builds the per-test-case filtered PipelineEntry for the folder summary,
+// through ONE shared gtms/execution index (BUG-253 / ENH-275 AC18): the directory is listed
+// once per summary operation and no out-of-view record is opened. defaultFramework is the
+// EXPLICIT --framework value (empty unless the flag was passed), so strict per-test-case
+// selection is on exactly when a filter was given. quietTasks suppresses the per-file task
+// warning for the BUG-251 subfolder look-below (Decision 14: no second warning).
+func buildSummaryEntries(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string, quietTasks bool) (map[string]*PipelineEntry, map[string]*manualRecord, resultsRefusals, error) {
+	wiringByTC, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, nil, resultsRefusals{}, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	overlay, refusals := scanTerminalResults(projectRoot, wiringByTC)
+	manuals := scanManualByTC(projectRoot)
+	tasks, err := scanTasksMaybeQuiet(projectRoot, quietTasks)
+	if err != nil {
+		return nil, nil, resultsRefusals{}, fmt.Errorf("scanning tasks: %w", err)
+	}
+	strict := defaultFramework != ""
+	idx := newPrimeRecordIndex(projectRoot)
+	byID := make(map[string]*PipelineEntry, len(testCases))
+	for _, tc := range testCases {
+		e := buildPipelineEntry(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], defaultFramework, strict, false, idx)
+		applyTaskStatus(&e, tasks)
+		ec := e
+		byID[tc.ID] = &ec
+	}
+	return byID, manuals, refusals, nil
+}
+
+// buildSummaryEntriesForRun is buildSummaryEntries for a by-run view (ENH-243 + ENH-275):
+// every result comes from the run overlay (rr), no task scan is consulted, and the prime
+// index is not needed (the run record carries its own adapter for run_kind). Manual coverage
+// still comes from the manual FILE (Owner Decision 7), returned in the manuals map.
+func buildSummaryEntriesForRun(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string, rr *RunRead) (map[string]*PipelineEntry, map[string]*manualRecord, error) {
+	wiringByTC, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	manuals := scanManualByTC(projectRoot)
+	strict := defaultFramework != ""
+	byID := make(map[string]*PipelineEntry, len(testCases))
+	for _, tc := range testCases {
+		e := buildPipelineEntry(projectRoot, tc, wiringByTC[tc.ID], rr.overlay, manuals[tc.ID], defaultFramework, strict, true)
+		byID[tc.ID] = &e
+	}
+	return byID, manuals, nil
+}
+
+// PipelineFolderSummaryForRun is the project summary for a by-run view (ENH-243).
+// Every count that depends on a result is worked out from the run's committed
+// execution records (rr): a test case with no result under the run is counted
+// where a never-executed test case is counted today, and an in-progress task
+// never contributes (the in-flight set is empty). created and automated come
+// from the wiring, unchanged.
+// withTriage folds the per-folder TRIAGED count into the summary from the SAME
+// resolved test cases, snapshot and wiring (REV-335 CODEX-003 / CODEX-004): no second
+// snapshot, no turning identity diagnostics into a hard error, and the count uses the
+// current-framework set the carrier uses, so project-scope `status --run --show-triage`
+// renders the same partial rows as without triage and names the affected identities.
+func PipelineFolderSummaryForRun(projectRoot string, defaultFramework string, rr *RunRead, withTriage bool) ([]FolderSummaryEntry, IdentityDiagnostics, error) {
+	snap, err := testcase.NewSnapshot(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, err
+	}
+	testCases, diags, err := resolveScopedSpecs(snap, projectRoot, nil)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, err
+	}
+	recs, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	tcDir := layout.TestCasesDir(projectRoot)
+	folderOf := func(tc testCaseFrontmatter) string { return deriveFolderName(tcDir, tc.SourceFile) }
+
+	// ENH-275: with no --framework filter the --run summary keeps the carrier path; under any
+	// explicit filter (run-kind or a script name) it counts what the --run rows show through
+	// the per-test-case entries, so a script filter excludes prime-path coverage too
+	// (CLAUDE-001). The --run record carries its own adapter, so no extra execution read is made.
+	if defaultFramework == "" {
+		carrier := buildAutomationCarrier(recs, rr.overlay, manualRecordsForRun(projectRoot, rr.overlay))
+		coverage := manualCoverageFromFile(projectRoot)
+		entries := folderSummaryFromCarrier(projectRoot, testCases, defaultFramework, carrier, map[string]bool{}, coverage)
+		if withTriage {
+			byTC, aerr := activeTriageByTC(projectRoot, nil)
+			if aerr != nil {
+				return nil, IdentityDiagnostics{}, aerr
+			}
+			counts := make(map[string]int)
+			for _, tc := range testCases {
+				folder := folderOf(tc)
+				if _, ok := counts[folder]; !ok {
+					counts[folder] = 0
+				}
+				if runFolderTriaged(byTC[tc.ID], defaultFramework, rr.overlay, tc.ID, recs[tc.ID]) {
+					counts[folder]++
+				}
+			}
+			for i := range entries {
+				c := counts[entries[i].Folder]
+				entries[i].Triaged = &c
+			}
+		}
+		return entries, diags, nil
+	}
+
+	// Run-kind filter: count what the --run rows show. Build the per-test-case run entries
+	// and aggregate from them (Decision 14), so the summary and the -r rows agree under --run.
+	entriesByID, manuals, err := buildSummaryEntriesForRun(projectRoot, testCases, defaultFramework, rr)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, err
+	}
+	var tri *folderTriageInputs
+	if withTriage {
+		byTC, aerr := activeTriageByTC(projectRoot, nil)
+		if aerr != nil {
+			return nil, IdentityDiagnostics{}, aerr
+		}
+		tri = &folderTriageInputs{
+			runGate: func(tcID string) bool {
+				// Notes are stored under manual; the kind gate is applied in folderEntryTriaged.
+				return runFolderTriaged(byTC[tcID], "manual", rr.overlay, tcID, recs[tcID])
+			},
 		}
 	}
+	entries := folderCountsFromEntries(testCases, entriesByID, manuals, defaultFramework, folderOf, tri)
 	return entries, diags, nil
+}
+
+// manualCoverageFromFile maps each manual-only test case to its coverage sub-state
+// ("prepared" when the file has no result yet, "recorded" when it has one),
+// computed from the manual result FILE. ENH-243 (CODEX-001): --run keeps this
+// automate-state classification unchanged, independent of the run result.
+func manualCoverageFromFile(projectRoot string) map[string]string {
+	out := make(map[string]string)
+	for tcID, mr := range scanManualByTC(projectRoot) {
+		if mr.Result == "" {
+			out[tcID] = "prepared"
+		} else {
+			out[tcID] = "recorded"
+		}
+	}
+	return out
+}
+
+// manualStateByTC maps each prime-path result file to its ENH-253 four-valued
+// recording state (prepared/filled/recorded/unknown), through one shared
+// per-command index of gtms/execution so the folder is listed once and each record
+// opened at most once (Decision 8). It is the manual-coverage override for the plain
+// folder summaries (no --run), so manual_recorded counts only truly recorded results
+// and the two new state counts are populated (Decision 4). The --run / --no-run
+// summaries keep manualCoverageFromFile (prepared/recorded only), unchanged (AC13a).
+// inScope restricts the computation to the test cases in view (CODEX-002, REV-397):
+// a scoped folder summary or gaps view works out the state only for its own test
+// cases, so it opens no execution record of an unrelated folder. A nil set means
+// every test case (no caller passes nil today). The index is built -- and the
+// execution folder therefore listed -- only when some in-scope test case has a
+// prime-path result file; a record is opened at most once and only for an in-scope
+// test case, via idx.match / idx.hasUnknownCandidate (corrected Decision 8 / AC16).
+func manualStateByTC(projectRoot string, inScope map[string]bool) map[string]string {
+	manuals := scanManualByTC(projectRoot)
+	scoped := make(map[string]*manualRecord, len(manuals))
+	for tcID, mr := range manuals {
+		if inScope == nil || inScope[tcID] {
+			scoped[tcID] = mr
+		}
+	}
+	if len(scoped) == 0 {
+		// Nothing in view has a result file: list and open nothing (BUG-253 AC4).
+		return map[string]string{}
+	}
+	idx := newPrimeRecordIndex(projectRoot)
+	out := make(map[string]string, len(scoped))
+	for tcID, mr := range scoped {
+		out[tcID] = manualResultState(projectRoot, tcID, mr, idx)
+	}
+	return out
+}
+
+// tcIDSet is the in-scope set of a resolved spec list, for manualStateByTC.
+func tcIDSet(testCases []testCaseFrontmatter) map[string]bool {
+	s := make(map[string]bool, len(testCases))
+	for _, tc := range testCases {
+		s[tc.ID] = true
+	}
+	return s
+}
+
+// manualRecordsForRun builds the manual carrier rows for the --run folder summary.
+// ENH-243 (CLAUDE-002): a manual test case's presence comes from the manual result
+// FILE (so a primed-but-not-run-this-run test case still counts, its automate and
+// manual-coverage state unchanged by --run, Owner Decision 7), while its Result --
+// which drives the executed/outcome counts -- comes from the run overlay (empty
+// when the run has no record for it, i.e. "not run"). A manual test case whose
+// file is gone but which does have a run record is still included from the run
+// overlay so it is not dropped.
+func manualRecordsForRun(projectRoot string, overlay map[string]overlayHit) map[string]*manualRecord {
+	out := make(map[string]*manualRecord)
+	for tcID, mr := range scanManualByTC(projectRoot) {
+		result := ""
+		if hit, ok := overlay[overlayKey(tcID, "manual")]; ok && hit.RunView {
+			result = hit.Result
+		}
+		out[tcID] = &manualRecord{TestCaseID: tcID, Framework: "manual", Result: result, ArtefactPath: mr.ArtefactPath}
+	}
+	for key, hit := range overlay {
+		if !hit.RunView {
+			continue
+		}
+		tcID, framework, ok := splitOverlayKey(key)
+		if !ok || framework != "manual" {
+			continue
+		}
+		if _, exists := out[tcID]; !exists {
+			out[tcID] = &manualRecord{TestCaseID: tcID, Framework: "manual", Result: hit.Result}
+		}
+	}
+	return out
+}
+
+// splitOverlayKey reverses overlayKey.
+func splitOverlayKey(key string) (testCase, framework string, ok bool) {
+	i := strings.IndexByte(key, '\x00')
+	if i < 0 {
+		return "", "", false
+	}
+	return key[:i], key[i+1:], true
 }
 
 // folderSummaryFromSpecs computes the per-folder summary from already-resolved,
@@ -182,8 +487,37 @@ func folderSummaryFromSpecs(projectRoot string, testCases []testCaseFrontmatter,
 		}
 	}
 
-	tcDir := layout.TestCasesDir(projectRoot)
+	// ENH-253: the plain folder summary counts by the four-valued recording state, so
+	// manual_recorded means truly recorded and manual_filled / manual_unknown are
+	// populated (Decision 4). The state is the manual-coverage override here.
+	return folderSummaryFromCarrier(projectRoot, testCases, defaultFramework, autoRecords, inFlightTCs, manualStateByTC(projectRoot, tcIDSet(testCases))), refusals, nil
+}
 
+// folderSummaryFromCarrier computes the per-folder summary from already-resolved
+// specs, a pre-built automation carrier and an in-flight TC set. ENH-243's --run
+// folder summary calls it with the run carrier and an empty in-flight set (a
+// by-run view counts only finished results from the execution records, so an
+// in-progress task never contributes).
+//
+// manualCoverageOverride (ENH-243 CODEX-001) decouples the manual-coverage counts
+// from the outcome counts. The plain path passes nil, so coverage is derived from
+// the carrier rows as before. Under --run the carrier's manual Result is the
+// RUN result (driving executed/outcome), which would mis-classify coverage, so the
+// run path passes the FILE-derived coverage here (Owner Decision 7: manual
+// coverage is automate state, unchanged by --run).
+func folderSummaryFromCarrier(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string, autoRecords map[string][]automationFrontmatter, inFlightTCs map[string]bool, manualCoverageOverride map[string]string) []FolderSummaryEntry {
+	tcDir := layout.TestCasesDir(projectRoot)
+	return folderSummaryFromCarrierGrouped(projectRoot, testCases, defaultFramework, autoRecords, inFlightTCs, manualCoverageOverride,
+		func(tc testCaseFrontmatter) string { return deriveFolderName(tcDir, tc.SourceFile) })
+}
+
+// folderSummaryFromCarrierGrouped is folderSummaryFromCarrier with the grouping key
+// supplied by folderOf. The project summary passes a closure over deriveFolderName
+// (every test case has a top-level folder or "(root)", so it never returns ""). The
+// BUG-251 subfolder summary passes a closure over deriveSubfolderName, which returns
+// "" for a test case directly in the target folder; those are the folder's OWN test
+// cases and are skipped here, so only the counting subfolders become rows.
+func folderSummaryFromCarrierGrouped(projectRoot string, testCases []testCaseFrontmatter, defaultFramework string, autoRecords map[string][]automationFrontmatter, inFlightTCs map[string]bool, manualCoverageOverride map[string]string, folderOf func(testCaseFrontmatter) string) []FolderSummaryEntry {
 	// Group test cases by folder
 	type folderAccum struct {
 		created   int
@@ -201,11 +535,17 @@ func folderSummaryFromSpecs(projectRoot string, testCases []testCaseFrontmatter,
 		// ENH-134: manual-coverage sub-state counts.
 		manualPrepared int
 		manualRecorded int
+		// ENH-253: the two new recording-state counts (plain path only).
+		manualFilled  int
+		manualUnknown int
 	}
 	folders := make(map[string]*folderAccum)
 
 	for _, tc := range testCases {
-		folder := deriveFolderName(tcDir, tc.SourceFile)
+		folder := folderOf(tc)
+		if folder == "" {
+			continue // BUG-251: skip the target folder's own test cases
+		}
 
 		acc, ok := folders[folder]
 		if !ok {
@@ -226,8 +566,24 @@ func folderSummaryFromSpecs(projectRoot string, testCases []testCaseFrontmatter,
 		}
 
 		// ENH-134: manual-coverage sub-state counts derived from ALL records,
-		// before framework filtering.
-		if records, ok := autoRecords[tc.ID]; ok {
+		// before framework filtering. ENH-243 (CODEX-001): under --run the coverage
+		// comes from the FILE via manualCoverageOverride, not the carrier's run-scoped
+		// Result, so Owner Decision 7 holds (coverage unchanged by --run).
+		if manualCoverageOverride != nil {
+			switch manualCoverageOverride[tc.ID] {
+			case "prepared":
+				acc.manualPrepared++
+			case "recorded":
+				acc.manualRecorded++
+			case ManualStateFilled:
+				// ENH-253: only the plain path's override (manualStateByTC) ever carries
+				// these; the --run override (manualCoverageFromFile) never does, so the
+				// by-run summary is unchanged (AC13a).
+				acc.manualFilled++
+			case ManualStateUnknown:
+				acc.manualUnknown++
+			}
+		} else if records, ok := autoRecords[tc.ID]; ok {
 			mc := deriveManualCoverage(records)
 			switch mc {
 			case "prepared":
@@ -290,13 +646,211 @@ func folderSummaryFromSpecs(projectRoot string, testCases []testCaseFrontmatter,
 			FrameworkMismatch: acc.frameworkMismatch,
 			ManualPrepared:    acc.manualPrepared,
 			ManualRecorded:    acc.manualRecorded,
+			ManualFilled:      acc.manualFilled,
+			ManualUnknown:     acc.manualUnknown,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Folder < entries[j].Folder
 	})
 
-	return entries, refusals, nil
+	return entries
+}
+
+// ENH-275 folder summary: count what the rows show.
+//
+// Decision 14 requires the per-folder summary to count, for each folder, exactly the results
+// the rows of the same command with the same filter would show. The surest way to guarantee
+// that is to count the SAME per-test-case entries the rows are built from. folderCountsFromEntries
+// takes the already-built, already-filtered PipelineEntry for each test case (the row the
+// user would see) and aggregates the FolderSummaryEntry counts from it, so the summary and the
+// rows cannot disagree. The caller builds the entries once (through one shared
+// primeRecordIndex on the plain path, or the run overlay on the --run path), satisfying AC18.
+//
+// filter is the EXPLICIT --framework value (empty unless the flag was passed, BUG-082). The
+// entries were built with that filter, so result/automate/execute carriers are already the
+// filtered row; this function only reads them and adds the manual-coverage and
+// framework-mismatch classifications the summary needs, through the same shared predicate.
+type folderTriageInputs struct {
+	byTC      map[string]map[string][]*triage.Record
+	overlay   map[string]overlayHit
+	strictRun bool
+	// runGate, when non-nil, decides the by-run triaged flag (runFolderTriaged) instead of
+	// the plain selectNoteForView path.
+	runGate func(tcID string) bool
+}
+
+func folderCountsFromEntries(testCases []testCaseFrontmatter, entriesByID map[string]*PipelineEntry, manuals map[string]*manualRecord, filter string, folderOf func(testCaseFrontmatter) string, triage *folderTriageInputs) []FolderSummaryEntry {
+	type folderAccum struct {
+		created           int
+		drafts            int
+		automated         int
+		executed          int
+		passing           int
+		failing           int
+		errored           int
+		skipped           int
+		inFlight          int
+		frameworkMismatch int
+		manualPrepared    int
+		manualRecorded    int
+		manualFilled      int
+		manualUnknown     int
+		triaged           int
+	}
+	folders := make(map[string]*folderAccum)
+
+	for _, tc := range testCases {
+		folder := folderOf(tc)
+		if folder == "" {
+			continue // BUG-251: the target folder's own test cases are not subfolder rows
+		}
+		acc, ok := folders[folder]
+		if !ok {
+			acc = &folderAccum{}
+			folders[folder] = acc
+		}
+		acc.created++
+		if strings.EqualFold(tc.Status, "draft") {
+			acc.drafts++
+		}
+
+		e := entriesByID[tc.ID]
+		if e == nil {
+			continue
+		}
+
+		// A row the explicit --framework filter (run-kind or script name) does not select shows
+		// a dash (Decision 14): it counts for nothing except framework_mismatch, when it has
+		// records of another framework or kind.
+		if e.FilteredOut {
+			if len(e.Frameworks) > 0 {
+				acc.frameworkMismatch++
+			}
+			continue
+		}
+
+		// A selected row's legacy carriers hold the result the filter chose, so the counts
+		// come straight off them.
+		switch e.LastResult {
+		case "pass":
+			acc.passing++
+		case "fail":
+			acc.failing++
+		case "error":
+			acc.errored++
+		case "skipped":
+			acc.skipped++
+		}
+		if e.LastResult != "none" && e.LastResult != "" {
+			acc.executed++
+		}
+		// automated counts a (non-manual) wiring framework (Decision 11: 0 under agent/manual).
+		if e.AutomateStatus == "complete" {
+			acc.automated++
+		}
+		// in_flight follows the tasks the filter selects (HasInFlightTask), not ExecuteStatus:
+		// a pending task over an earlier result keeps ExecuteStatus at the result (PEER round 3).
+		if e.HasInFlightTask {
+			acc.inFlight++
+		}
+		// Manual-coverage sub-states count only the prime-path results the filter selects.
+		// CLAUDE-001 (REV-397): count by the four-valued recording state the entry carries
+		// (ManualCoverage), not by whether a result is typed in, so an explicit --framework
+		// plain view counts manual_filled / manual_unknown like the unfiltered view
+		// (Decision 4). The carrier holds prepared/recorded only under --run, so the by-run
+		// summary keeps those two and gains neither new count (AC13a). A filled result is
+		// not selected under --framework agent (its kind is "", Decision 5).
+		if mr := manuals[tc.ID]; mr != nil && manualCoverageSelectedByFilter(filter, manualEntryKind(e)) {
+			switch e.ManualCoverage {
+			case ManualStatePrepared:
+				acc.manualPrepared++
+			case ManualStateRecorded:
+				acc.manualRecorded++
+			case ManualStateFilled:
+				acc.manualFilled++
+			case ManualStateUnknown:
+				acc.manualUnknown++
+			}
+		}
+		// TRIAGED follows the selected result (Decision 12).
+		if triage != nil && folderEntryTriaged(tc.ID, e, filter, triage) {
+			acc.triaged++
+		}
+	}
+
+	entries := make([]FolderSummaryEntry, 0, len(folders))
+	for name, acc := range folders {
+		fse := FolderSummaryEntry{
+			Folder:            name,
+			Created:           acc.created,
+			DraftCount:        acc.drafts,
+			Automated:         acc.automated,
+			Executed:          acc.executed,
+			Passing:           acc.passing,
+			Failing:           acc.failing,
+			Errored:           acc.errored,
+			Skipped:           acc.skipped,
+			InFlight:          acc.inFlight,
+			FrameworkMismatch: acc.frameworkMismatch,
+			ManualPrepared:    acc.manualPrepared,
+			ManualRecorded:    acc.manualRecorded,
+			ManualFilled:      acc.manualFilled,
+			ManualUnknown:     acc.manualUnknown,
+		}
+		if triage != nil {
+			c := acc.triaged
+			fse.Triaged = &c
+		}
+		entries = append(entries, fse)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Folder < entries[j].Folder })
+	return entries
+}
+
+// manualEntryKind returns the run kind of a built entry's prime-path (stored "manual")
+// framework entry ("" when not known or absent).
+func manualEntryKind(e *PipelineEntry) string {
+	for _, fe := range e.Frameworks {
+		if fe.Framework == "manual" {
+			return fe.RunKind
+		}
+	}
+	return ""
+}
+
+// manualCoverageSelectedByFilter reports whether a prime-path result's manual-coverage
+// sub-state is counted under the filter. No filter counts any; a run-kind filter counts by
+// kind (the shared predicate); a script filter never counts a prime-path result.
+func manualCoverageSelectedByFilter(filter, kind string) bool {
+	switch filter {
+	case "":
+		return true
+	case "agent", "manual":
+		return manualSelectedByFilter(filter, kind)
+	default:
+		return false
+	}
+}
+
+// folderEntryTriaged decides the per-test-case TRIAGED flag under the filter. A run-kind
+// filter looks under the stored "manual" framework and gates by the result's kind; a script
+// filter and no filter use the framework name directly, as before ENH-275.
+func folderEntryTriaged(tcID string, e *PipelineEntry, filter string, triage *folderTriageInputs) bool {
+	if triage.runGate != nil {
+		if !triage.runGate(tcID) {
+			return false
+		}
+		if isRunKindFilter(filter) {
+			return manualSelectedByFilter(filter, manualEntryKind(e))
+		}
+		return true
+	}
+	if isRunKindFilter(filter) {
+		return tcIsTriaged(triage.byTC[tcID], "manual", triage.overlay, tcID, triage.strictRun) &&
+			manualSelectedByFilter(filter, manualEntryKind(e))
+	}
+	return tcIsTriaged(triage.byTC[tcID], filter, triage.overlay, tcID, triage.strictRun)
 }
 
 // deriveFolderName extracts the immediate subfolder name under gtms/test/cases/.
@@ -313,6 +867,29 @@ func deriveFolderName(tcDir, sourceFile string) string {
 		return parts[0]
 	}
 	return "(root)"
+}
+
+// deriveSubfolderName returns the first path component of a test case's directory
+// relative to baseAbs (the target folder's absolute path), used by the BUG-251
+// subfolder summary. It returns "" when the test case is directly in baseAbs (the
+// folder's OWN test case, left out of the subfolder table) or is not under baseAbs.
+// Both baseAbs and sourceFile are logical paths rooted at the project root, so this
+// stays consistent with deriveFolderName's attribution.
+func deriveSubfolderName(baseAbs, sourceFile string) string {
+	dir := filepath.Dir(sourceFile)
+	rel, err := filepath.Rel(baseAbs, dir)
+	if err != nil || rel == "." {
+		return ""
+	}
+	slashRel := filepath.ToSlash(rel)
+	if strings.HasPrefix(slashRel, "../") || slashRel == ".." {
+		return "" // not under the target folder
+	}
+	parts := strings.SplitN(slashRel, "/", 2)
+	if len(parts) > 0 && parts[0] != "" {
+		return parts[0]
+	}
+	return ""
 }
 
 // PipelineDetail returns detailed pipeline information for a single test case.
@@ -388,7 +965,118 @@ func PipelineDetailWithSnapshot(snap *testcase.Snapshot, projectRoot, testCaseID
 		return nil, diags, fmt.Errorf("scanning tasks: %w", err)
 	}
 
-	pe := buildPipelineEntry(projectRoot, *tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], defaultFramework, strictFramework)
+	detail := assembleDetail(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], tasks, defaultFramework, strictFramework, false)
+	return detail, diags, nil
+}
+
+// PipelineDetailForRun is PipelineDetailWithSnapshot for a by-run view (ENH-243).
+// It resolves the owner the same way, then builds the detail from the committed
+// execution records (rr) instead of the .gtms/results handoff overlay: no manual
+// result file is read, and no task scan is consulted (a task in progress is not a
+// finished result under the run, so it shows as "not run"). The run overlay is
+// read-only and carries no results-directory refusals.
+func PipelineDetailForRun(snap *testcase.Snapshot, projectRoot, testCaseID, defaultFramework string, strictFramework bool, rr *RunRead) (*PipelineDetailEntry, IdentityDiagnostics, error) {
+	owner, err := snap.RequireOwner(testCaseID)
+	if err != nil {
+		if errors.Is(err, testcase.ErrOwnerNotFound) {
+			return nil, IdentityDiagnostics{}, fmt.Errorf("test case '%s' not found", testCaseID)
+		}
+		return nil, IdentityDiagnostics{}, err
+	}
+	tc, badField := testCaseFromNormalized(owner.Metadata(), owner.DecodeFailure())
+	if badField != "" {
+		return nil, IdentityDiagnostics{}, fmt.Errorf("reading test case '%s' at %s: field '%s' has the wrong type", testCaseID, owner.SpecRel(), badField)
+	}
+	tc.SourceFile = owner.SpecAbs()
+
+	wiringByTC, err := wiringScan(projectRoot)
+	if err != nil {
+		return nil, IdentityDiagnostics{}, fmt.Errorf("scanning wiring records: %w", err)
+	}
+	// ENH-243 (CLAUDE-002): pass the manual FILE so the automate/create state is
+	// unchanged by --run (Owner Decision 7); runMode=true makes buildPipelineEntry
+	// take only the result fields from the run overlay.
+	manuals := scanManualByTC(projectRoot)
+	detail := assembleDetail(projectRoot, tc, wiringByTC[tc.ID], rr.overlay, manuals[tc.ID], nil, defaultFramework, strictFramework, true)
+	return detail, IdentityDiagnostics{}, nil
+}
+
+// AttachEvidenceToDetailForRun reads the manual-result copy of the result the run
+// shows for this single test case and attaches it to the manual framework entry
+// (ENH-265 Decisions 6/7/9). It is called only on the single-test-case --run
+// detail path; folder, -r, project and plain views never call it, so their
+// entries keep no `evidence` key (AC15).
+//
+// Only the copy of the shown manual result is read (Decision 9): the one chosen
+// for this run by the shared ENH-254 order, found by the execution record's own
+// name. A manual result with no copy attaches the Null() sentinel so the view
+// says "no evidence" and the JSON carries `evidence: null` (AC14); a broken copy
+// attaches a {path,error} evidence the CLI reports with a non-zero exit (AC18); a
+// readable copy attaches the full object (AC12). When the run shows no manual
+// result for the test case (the manual entry is "not run"), nothing is attached.
+func AttachEvidenceToDetailForRun(projectRoot string, detail *PipelineDetailEntry, rr *RunRead) {
+	if detail == nil || rr == nil {
+		return
+	}
+	// CLAUDE-002 / CODEX-003: read and attach the manual copy only when the manual
+	// framework is the one the view shows (Decision 9: only the shown result's copy
+	// is read). When another framework is selected (e.g. --framework fx), GTMS never
+	// locates or reads the manual copy, so an unshown broken manual copy cannot make
+	// the view exit non-zero or leak into the JSON.
+	if detail.Framework != "manual" {
+		return
+	}
+	hit, ok := rr.overlay[overlayKey(detail.TestCaseID, "manual")]
+	for i := range detail.Frameworks {
+		if detail.Frameworks[i].Framework != "manual" {
+			continue
+		}
+		if !ok || !hit.RunView {
+			return // no manual result under this run: nothing to show
+		}
+		copyRel := hit.EvidenceCopyRel
+		if copyRel == "" {
+			detail.Frameworks[i].Evidence = evidence.Null()
+			return
+		}
+		copyAbs := filepath.Join(projectRoot, filepath.FromSlash(copyRel))
+		ev := evidence.ReadEvidence(copyAbs, copyRel, evidence.Want{
+			TestCaseID: detail.TestCaseID,
+			RawResult:  hit.RawResult,
+			Run:        hit.Run,
+		})
+		if ev == nil {
+			ev = evidence.Null() // the shown result has no copy
+		}
+		detail.Frameworks[i].Evidence = ev
+		// ENH-265 AC12: under --run the manual entry's artefact names the copy, not
+		// the live file. Only when a copy path is known (valid or broken evidence);
+		// a result with no copy keeps its existing artefact.
+		if !ev.IsNull() {
+			detail.Frameworks[i].Artefact = ev.Path
+		}
+		return
+	}
+}
+
+// assembleDetail builds a PipelineDetailEntry from a resolved spec, its wiring
+// records, a result overlay, the optional manual result record and the optional
+// task set. A nil tasks slice makes applyTaskStatus a no-op, which is how the
+// --run detail view keeps an in-progress task from showing as a result. runMode
+// (ENH-243) tells buildPipelineEntry to take manual result fields from the run
+// overlay rather than the manual result file.
+func assembleDetail(projectRoot string, tc *testCaseFrontmatter, wiringRecs []*wiring.WiringRecord, overlay map[string]overlayHit, manual *manualRecord, tasks []taskFrontmatter, defaultFramework string, strictFramework bool, runMode bool) *PipelineDetailEntry {
+	// BUG-253: on the plain (non --run) view build one per-command index and pass it,
+	// so the single-test-case path lists gtms/execution once and opens only this test
+	// case's own records -- the (up to two) time/run joins and the ENH-170 match share
+	// one open, instead of each scanning the whole folder. --run never needs the prime
+	// index, so it passes none, exactly as the --run folder path does.
+	var pe PipelineEntry
+	if runMode {
+		pe = buildPipelineEntry(projectRoot, *tc, wiringRecs, overlay, manual, defaultFramework, strictFramework, true)
+	} else {
+		pe = buildPipelineEntry(projectRoot, *tc, wiringRecs, overlay, manual, defaultFramework, strictFramework, false, newPrimeRecordIndex(projectRoot))
+	}
 	applyTaskStatus(&pe, tasks)
 
 	detail := &PipelineDetailEntry{
@@ -412,13 +1100,18 @@ func PipelineDetailWithSnapshot(snap *testcase.Snapshot, projectRoot, testCaseID
 		LastResultDate:        pe.LastResultDate,
 		Framework:             pe.Framework,
 		LastRunAt:             pe.LastRunAt,
+		LastRecordedHere:      pe.LastRecordedHere, // ENH-254: drives the EXECUTE-line "loaded" marker
+		Run:                   pe.Run,              // ENH-240
 		Stale:                 pe.Stale,
 		StaleTestCaseHash:     pe.StaleTestCaseHash,
 		ManualCoverage:        pe.ManualCoverage,
+		ManualStateMark:       pe.ManualStateMark, // ENH-253: EXECUTE-line not-recorded suffix
 		AvailableFrameworks:   pe.AvailableFrameworks,
-		DriftDetected:         pe.DriftDetected,
-		DriftDetectedAt:       pe.DriftDetectedAt,
-		TestCaseHashAtExecute: pe.TestCaseHashAtExecute,
+		DriftDetected:            pe.DriftDetected,
+		DriftDetectedAt:          pe.DriftDetectedAt,
+		TestCaseHashAtExecute:    pe.TestCaseHashAtExecute,
+		SpecChangedSinceRecorded: pe.SpecChangedSinceRecorded, // ENH-252 / REV-399: cause of the drift line wording
+		MissingFiles:             pe.MissingFiles,             // BUG-245: linked frameworks with a missing file, for the card
 	}
 	// Default to "none" for the CLI label vocabulary when nothing has been
 	// populated by the wiring/overlay path (preserves the pre-cutover detail
@@ -460,7 +1153,55 @@ func PipelineDetailWithSnapshot(snap *testcase.Snapshot, projectRoot, testCaseID
 		detail.AutomateDate = automationRecordMtime(projectRoot, tc.ID, pe.SelectedFramework)
 	}
 
-	return detail, diags, nil
+	// ENH-170: carry the row's label/kind for the EXECUTE bracket and the AUTOMATE
+	// wording, and the single Run by name from the framework entry that represents
+	// the row (the committed record's name only, Decision 18). Empty when no name is
+	// known or the kind is not known -- applyRunKinds already gated fe.ExecutedBy.
+	detail.Label = pe.Label
+	detail.RunKind = pe.RunKind
+	detailRowFw := pe.Framework
+	if detailRowFw == "" {
+		detailRowFw = pe.SelectedFramework
+	}
+	for _, fe := range pe.Frameworks {
+		if fe.Framework == detailRowFw {
+			detail.RunBy = fe.ExecutedBy
+			detail.Environment = fe.Environment // ENH-249: EXECUTE-line env of the displayed result
+			break
+		}
+	}
+
+	// ENH-275: a single-test-case view the --framework filter does not select shows a dash
+	// for AUTOMATE / EXECUTE / LAST RESULT and no "Run by:" line. The flat carriers drive the
+	// screen only -- status detail --json uses frameworks[] and selected_framework (already
+	// null via the cleared SelectedFramework) -- so they are zeroed here. The single-test-case
+	// map view keeps its own MapEntry short fields (Decision 11).
+	detail.FilteredOut = pe.FilteredOut
+	if pe.FilteredOut {
+		detail.AutomateStatus = "none"
+		detail.ExecuteStatus = "none"
+		detail.LastResult = "none"
+		detail.Label = ""
+		detail.RunKind = ""
+		detail.Framework = ""
+		detail.RunBy = ""
+		detail.Stale = false
+		detail.StaleTestCaseHash = false
+		detail.DriftDetected = false
+		detail.SpecChangedSinceRecorded = false
+		detail.ManualCoverage = ""
+		detail.ManualStateMark = "" // ENH-253: a filtered-out row shows a dash, never a not-recorded suffix (tc-f9ced5d2 step 3)
+		detail.MissingFiles = nil   // BUG-245: a filtered-out card shows no missing-file text (the mark/line are hidden with the dashes)
+		// TP-001: the EXECUTE line must read "-- (--)", not "-- (--, run n1)". The run name
+		// and the loaded-marker time are result state, so they are cleared with the rest.
+		detail.Run = ""
+		detail.Environment = "" // ENH-249: environment is result state too
+		detail.LastRunAt = ""
+		detail.LastRecordedHere = ""
+		detail.LastResultDate = ""
+	}
+
+	return detail
 }
 
 // scanAutomationRecords reads the canonical automation identity from
@@ -484,7 +1225,15 @@ func scanAutomationRecords(projectRoot string) (map[string][]automationFrontmatt
 	}
 	overlay, refusals := scanTerminalResults(projectRoot, recs)
 	manuals := scanManualByTC(projectRoot)
+	return buildAutomationCarrier(recs, overlay, manuals), refusals, nil
+}
 
+// buildAutomationCarrier assembles the transitional automationFrontmatter carrier
+// from wiring records, a terminal-or-run result overlay, and the manual-only
+// result rows. ENH-243 reuses it for the --run folder summary by passing the run
+// overlay (RunView hits) and manual rows derived from the run overlay instead of
+// the .gtms/results overlay and the manual result file.
+func buildAutomationCarrier(recs map[string][]*wiring.WiringRecord, overlay map[string]overlayHit, manuals map[string]*manualRecord) map[string][]automationFrontmatter {
 	out := make(map[string][]automationFrontmatter)
 	for tcID, wRecs := range recs {
 		for _, w := range wRecs {
@@ -535,7 +1284,7 @@ func scanAutomationRecords(projectRoot string) (map[string][]automationFrontmatt
 		out[tcID] = append(out[tcID], af)
 	}
 
-	return out, refusals, nil
+	return out
 }
 
 // wiringScanFn is a package-level seam so test fixtures can stub the
@@ -635,7 +1384,22 @@ func availableFrameworks(records []automationFrontmatter) []string {
 }
 
 // scanTasks reads all task files from active status directories (pending, in-progress).
+// It warns on stderr for each task file it cannot parse.
 func scanTasks(projectRoot string) ([]taskFrontmatter, error) {
+	return scanTasksMaybeQuiet(projectRoot, false)
+}
+
+// scanTasksQuiet is scanTasks without the per-file "warning: skipping ..." stderr line.
+// BUG-251 CLAUDE-002: the subfolder look-below reuses it so a malformed task file is not
+// warned about a second time -- the folder view's own-table read (status) or map's own
+// read has already surfaced it, and gaps never scans tasks at all, so its subfolder
+// summary must stay silent too (Decision 14: the look-below prints no warning a file the
+// same command with -r would not).
+func scanTasksQuiet(projectRoot string) ([]taskFrontmatter, error) {
+	return scanTasksMaybeQuiet(projectRoot, true)
+}
+
+func scanTasksMaybeQuiet(projectRoot string, quiet bool) ([]taskFrontmatter, error) {
 	tasksDir := layout.TasksDir(projectRoot)
 	if _, err := os.Stat(tasksDir); os.IsNotExist(err) {
 		return nil, nil
@@ -664,7 +1428,9 @@ func scanTasks(projectRoot string) ([]taskFrontmatter, error) {
 			path := filepath.Join(dir, entry.Name())
 			task, err := parseTaskFile(path)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", path, err)
+				if !quiet {
+					fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", path, err)
+				}
 				continue
 			}
 			// Use the directory name as the canonical status
@@ -754,7 +1520,7 @@ func readManualDriftDiagnostics(projectRoot string, ar automationFrontmatter) ma
 	}
 
 	var fields manualResultDriftFields
-	if err := yaml.Unmarshal(data, &fields); err != nil {
+	if err := yamldecode.Unmarshal(data, &fields); err != nil {
 		return manualDriftDiagnostics{}
 	}
 
@@ -853,70 +1619,212 @@ func applyTaskStatus(entry *PipelineEntry, tasks []taskFrontmatter) {
 	manualView := entry.RequestedFramework == "manual" || entry.SelectedFramework == "manual"
 	nonManualView := !manualView &&
 		(entry.SelectedFramework != "" || entry.Wired)
-	// Track newest error and completed execute task timestamps.
-	// ISO 8601 strings are lexicographically sortable, so string comparison works.
-	var newestErrorCreated string
-	var newestCompleteCreated string
 
+	// Committed-result carriers, snapshotted BEFORE any task is applied.
+	crExecuteStatus := entry.ExecuteStatus
+	crLastResult := entry.LastResult
+	crAutomateStatus := entry.AutomateStatus
+
+	// Active create/automate tasks apply to every view (they are not framework-filtered here).
 	for _, task := range tasks {
 		if task.Target != entry.TestCaseID {
 			continue
 		}
-
-		// Active tasks (pending/in-progress) affect all stage statuses
-		if task.Status == "pending" || task.Status == "in-progress" {
-			switch task.Type {
-			case "create":
-				if entry.CreateStatus == "none" || task.Status == "in-progress" {
-					entry.CreateStatus = task.Status
-				}
-			case "automate":
-				if entry.AutomateStatus == "none" || task.Status == "in-progress" {
-					entry.AutomateStatus = task.Status
-				}
-			case "execute":
-				if entry.ExecuteStatus == "none" || task.Status == "in-progress" {
-					entry.ExecuteStatus = task.Status
-				}
-			}
+		if task.Status != "pending" && task.Status != "in-progress" {
 			continue
 		}
-
-		// Track newest error and completed execute tasks for timestamp comparison
-		if task.Type == "execute" {
-			if task.Status == "error" && task.Created > newestErrorCreated {
-				// BUG-210: a reserved-adapter (manual) execute error does not
-				// override a selected non-manual framework view.
-				if !(nonManualView && isReservedMode3ExecuteAdapter(task.Adapter)) {
-					newestErrorCreated = task.Created
-				}
+		switch task.Type {
+		case "create":
+			if entry.CreateStatus == "none" || task.Status == "in-progress" {
+				entry.CreateStatus = task.Status
 			}
-			if task.Status == "complete" && task.Created > newestCompleteCreated {
-				newestCompleteCreated = task.Created
+		case "automate":
+			if entry.AutomateStatus == "none" || task.Status == "in-progress" {
+				entry.AutomateStatus = task.Status
 			}
 		}
 	}
 
-	// Apply execute status based on which is newer: error or completed.
-	// If a completed task is the same age or newer than the error task,
-	// the error is stale and should not override.
-	//
-	// BUG-044: also compare against the automation record's executed_at (was last-formal-run-at).
-	// When the record carries a pass or skipped result whose run-at timestamp
-	// is at least as recent as the error task, the error task is an
-	// infrastructure artefact (e.g. adapter cancelled) and must not override
-	// the authoritative record. The allow-list is strict: only pass/skipped
-	// records supersede. If the record's own result is fail or error, the
-	// error task is consistent with the record and the override proceeds --
-	// otherwise the detail-view label renders "Fail"/"Error" instead of the
-	// "Error" that formatExecuteLabel emits when ExecuteStatus=="error".
+	// ENH-275 (PEER-001): the UNFILTERED execute status -- every execute task applied --
+	// feeds the gtms map --json short fields, which stay as-today under every filter
+	// (Decision 11). Execute tasks never change last_result; AutomateStatus above is already
+	// unfiltered (automate tasks are not framework-filtered).
+	entry.MapLastResult = crLastResult
+	entry.MapExecuteStatus, _, _ = computeExecuteTaskStatus(entry, tasks, nonManualView,
+		func(string) bool { return true })
+	entry.MapAutomateStatus = entry.AutomateStatus
+
+	// ENH-275 (PEER round 3): the folder summary's in_flight counts the pending/in-progress
+	// execute tasks the --framework filter SELECTS, not the row's ExecuteStatus mark. A pending
+	// task on a test case that already has a result leaves ExecuteStatus at that result, so the
+	// task presence is recorded here independently (inFlightTaskCounts applies the filter).
+	for _, task := range tasks {
+		if task.Target != entry.TestCaseID || task.Type != "execute" {
+			continue
+		}
+		if (task.Status == "pending" || task.Status == "in-progress") &&
+			inFlightTaskCounts(entry.RequestedFramework, task.Adapter) {
+			entry.HasInFlightTask = true
+			break
+		}
+	}
+
+	// BUG-236 Decision 13: mark a pending/in-progress prime-path (Mode-3) execute task
+	// uniformly -- independent of the --framework filter -- so the status Next hint can leave
+	// such a row out of its working. Under --framework agent the lifecycle below is reverted
+	// and inFlightTaskCounts("agent", _) is false, so HasInFlightTask does not capture it.
+	for _, task := range tasks {
+		if task.Target != entry.TestCaseID || task.Type != "execute" {
+			continue
+		}
+		if (task.Status == "pending" || task.Status == "in-progress") &&
+			isReservedMode3ExecuteAdapter(task.Adapter) {
+			entry.HasActivePrimePathExecute = true
+			break
+		}
+	}
+
+	// ENH-275 (CODEX-001): the FILTERED execute status -- for the status/detail screen and the
+	// folder-summary counts -- applies only the execute tasks the --framework filter shows,
+	// BEFORE precedence. Under a run-kind filter only Mode-3 (prime-path) execute tasks count;
+	// under a script framework's filter only that framework's own (non-Mode-3) tasks count. So
+	// a script task never overrides a selected prime-path result under agent/manual (and never
+	// counts in in_flight there), and a prime-path task never counts under a script filter; a
+	// completed script task cannot suppress a prime-path error under a run-kind filter either.
+	var activeExecAdapter, errorTaskAdapter string
+	entry.ExecuteStatus, activeExecAdapter, errorTaskAdapter = computeExecuteTaskStatus(entry, tasks, nonManualView,
+		func(adapter string) bool { return executeTaskInFilteredView(entry.RequestedFramework, adapter) })
+
+	// ENH-275 (CLAUDE-002/CODEX-002, BUG-210): classify a result-less prime-path execute
+	// LIFECYCLE from the task itself, independently of any prior committed result. It is of
+	// unknown kind (Decision 8 "Nothing executed yet" / "A run that ended in an error"), so
+	// --framework manual shows it and --framework agent or a script framework's filter hide
+	// it and reveal the committed result beneath (if any). It is a result-less lifecycle when:
+	//   - an active (pending/in-progress) Mode-3 execute task drove ExecuteStatus (a rerun
+	//     over any prior result), or
+	//   - a Mode-3 execute task's error drove ExecuteStatus AND no committed result sits
+	//     beneath it (crLastResult == "none"); an error that overlays a committed result keeps
+	//     that result's kind, and a committed result:error stays reconcile's business.
+	// Every other case keeps reconcileRunKindFilter's committed-result decision -- including a
+	// manual run that ended in an error WITH a filled result file, whose unfiltered
+	// ExecuteStatus stays "error" so gtms map --json reports it (PEER-001).
+	var lifecycleAdapter string
+	switch entry.ExecuteStatus {
+	case "in-progress", "pending":
+		lifecycleAdapter = activeExecAdapter
+	case "error":
+		if crLastResult == "none" {
+			lifecycleAdapter = errorTaskAdapter
+		}
+	}
+	if entry.RequestedFramework != "" && isReservedMode3ExecuteAdapter(lifecycleAdapter) {
+		if entry.RequestedFramework == "manual" {
+			// The unknown-kind lifecycle is shown; a committed result (if any) is of another
+			// kind and is not shown under manual, so its result carriers are cleared.
+			entry.FilteredOut = false
+			entry.SelectedFramework = "manual"
+			entry.LastResult = "none"
+			entry.LastResultDate = ""
+			entry.Label = ""
+			entry.RunKind = ""
+		} else {
+			// agent or a script framework: hide the unknown-kind lifecycle, revert to the
+			// committed result beneath it, and keep reconcile's committed-result FilteredOut.
+			entry.ExecuteStatus = crExecuteStatus
+			entry.LastResult = crLastResult
+			entry.AutomateStatus = crAutomateStatus
+		}
+	}
+}
+
+// executeTaskInFilteredView reports whether an execute task's state belongs in the FILTERED
+// status/detail/summary view under the given --framework value. No filter shows every task;
+// a run-kind filter (agent/manual) shows only prime-path (Mode-3) execute tasks; a script
+// framework's filter shows only that framework's own (non-Mode-3) tasks. The gate is applied
+// before task precedence so a hidden task cannot set the status, count in in_flight, or
+// suppress another task's error (CODEX-001). The map --json short fields bypass it (they use
+// the unfiltered pass).
+func executeTaskInFilteredView(requested, adapter string) bool {
+	switch requested {
+	case "":
+		return true
+	case "manual", "agent":
+		return isReservedMode3ExecuteAdapter(adapter)
+	default:
+		return !isReservedMode3ExecuteAdapter(adapter)
+	}
+}
+
+// computeExecuteTaskStatus runs the execute-task precedence for one test case. It starts from
+// entry.ExecuteStatus -- the committed-result status, which is still the pre-task value at both
+// call sites (the active create/automate loop above touches only create/automate, and the
+// unfiltered pass does not write ExecuteStatus) -- then applies an active (pending/in-progress)
+// task (in-progress always wins; a pending task only when nothing is set) and the
+// newest-error-vs-complete override with the BUG-044 recordSupersedes guard (reading
+// entry.LastResult / entry.LastRunAt, both still the committed values here) and the BUG-210
+// reserved-error suppression. Only execute tasks the `show` predicate admits take part, so the
+// same precedence serves both the unfiltered pass (show-all) and the filtered pass
+// (framework-gated). It returns the computed status plus the adapter of the active task that
+// set it and of the surviving newest error task, which classify a result-less prime-path
+// lifecycle in the caller.
+//
+// It takes no string parameter and resolves no identity: the start, the outcome and the times
+// all come from the *PipelineEntry it is handed (ADR-024 effect-guard: a plain string parameter
+// that flowed to the return read, under the taint fixpoint, as a cases-path resolver).
+func computeExecuteTaskStatus(entry *PipelineEntry, tasks []taskFrontmatter, nonManualView bool, show func(adapter string) bool) (exec, activeAdapter, errorAdapter string) {
+	exec = entry.ExecuteStatus
+	var newestErrorCreated, newestCompleteCreated string
+	for _, task := range tasks {
+		if task.Target != entry.TestCaseID || task.Type != "execute" || !show(task.Adapter) {
+			continue
+		}
+		switch task.Status {
+		case "pending", "in-progress":
+			if exec == "none" || task.Status == "in-progress" {
+				exec = task.Status
+				activeAdapter = task.Adapter
+			}
+		case "error":
+			if task.Created > newestErrorCreated &&
+				!(nonManualView && isReservedMode3ExecuteAdapter(task.Adapter)) {
+				newestErrorCreated = task.Created
+				errorAdapter = task.Adapter
+			}
+		case "complete":
+			if task.Created > newestCompleteCreated {
+				newestCompleteCreated = task.Created
+			}
+		}
+	}
 	if newestErrorCreated != "" && newestErrorCreated > newestCompleteCreated {
 		recordSupersedes := entry.LastRunAt != "" &&
 			entry.LastRunAt >= newestErrorCreated &&
 			(entry.LastResult == "pass" || entry.LastResult == "skipped")
 		if !recordSupersedes {
-			entry.ExecuteStatus = "error"
+			exec = "error"
 		}
+	}
+	return exec, activeAdapter, errorAdapter
+}
+
+// inFlightTaskCounts reports whether a pending/in-progress execute task counts toward the
+// folder summary's in_flight under the --framework filter (ENH-275 Decision 11 / PEER round 3):
+// the count follows the tasks the filter SELECTS, not the row's ExecuteStatus mark (a pending
+// task over an earlier result leaves ExecuteStatus at the result, yet is still a queued run).
+// No filter counts any execute task; a script framework's filter counts that framework's own
+// (non-Mode-3) tasks; --framework manual counts prime-path (Mode-3) tasks -- of unknown kind
+// while unfinished (Decision 8); --framework agent counts none (an unfinished prime-path run is
+// unknown, not agent, and a script task is not a prime-path run).
+func inFlightTaskCounts(requested, adapter string) bool {
+	switch requested {
+	case "":
+		return true
+	case "manual":
+		return isReservedMode3ExecuteAdapter(adapter)
+	case "agent":
+		return false
+	default:
+		return !isReservedMode3ExecuteAdapter(adapter)
 	}
 }
 
@@ -925,6 +1833,7 @@ func applyTaskStatus(entry *PipelineEntry, tasks []taskFrontmatter) {
 // or if the spec cannot be resolved/hashed (graceful degradation).
 //
 // ENH-117: mirrors isStaleArtefact but compares the spec hash, not the artefact hash.
+
 // isStaleTestCaseHashForSpec compares ar.TestCaseHash against the current content of
 // the proven spec at specAbs (absolute). It performs no identity resolution. Empty
 // stored hash or an unreadable spec is not stale (graceful degradation, unchanged).
@@ -940,6 +1849,44 @@ func isStaleTestCaseHashForSpec(specAbs string, ar automationFrontmatter) bool {
 		return false
 	}
 	return currentHash != ar.TestCaseHash
+}
+
+// isCanonicalTestCaseHash reports whether s is a GTMS test-case hash as GTMS writes
+// one: exactly 16 lowercase hexadecimal characters (ENH-252 Decision 6). A hand-edited
+// test_case_hash of any other shape (empty, 15 or 17 characters, upper-case, or other
+// text) is never marked, because gtms prime --update-hash rewrites that line only when
+// it already holds such a hash -- so a mark on any other value could never be cleared.
+func isCanonicalTestCaseHash(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// specChangedSinceRecorded reports whether a recorded prime-path result's stored
+// test_case_hash is a canonical GTMS hash that no longer matches the current content of
+// the proven spec at specAbs (ENH-252 Decision 3/6). It is the later-edit drift test: a
+// recorded result whose spec was edited AFTER the result was recorded. It writes nothing
+// and mirrors isStaleTestCaseHashForSpec's graceful degradation -- a non-canonical stored
+// hash, an empty spec path, or an unreadable spec is not a change. The caller gates this
+// on the ENH-253 `recorded` state and on the absence of execute-time drift (Decision 4).
+func specChangedSinceRecorded(specAbs, storedHash string) bool {
+	if !isCanonicalTestCaseHash(storedHash) {
+		return false
+	}
+	if specAbs == "" {
+		return false
+	}
+	currentHash, err := pipeline.HashFile(specAbs)
+	if err != nil {
+		return false
+	}
+	return currentHash != storedHash
 }
 
 // isStaleArtefact checks if the wiring-bound artefact has been modified

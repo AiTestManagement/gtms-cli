@@ -47,8 +47,8 @@ type TriageView struct {
 // returned directly (ENH-201 item 5). Selection reads no spec, wiring, or
 // handoff; only the result JOIN consults the overlay, and its absence yields a
 // nil comparison rather than an error.
-func ShowTriage(projectRoot, testCaseID, framework string) (*TriageView, error) {
-	path, err := selectTriageRecordPath(projectRoot, testCaseID, framework)
+func ShowTriage(projectRoot, testCaseID, framework string, sel TriageSelect) (*TriageView, error) {
+	path, err := selectTriageRecordPath(projectRoot, testCaseID, framework, sel)
 	if err != nil {
 		return nil, err
 	}
@@ -57,14 +57,66 @@ func ShowTriage(projectRoot, testCaseID, framework string) (*TriageView, error) 
 		return nil, err
 	}
 
-	// Single-TC overlay is sufficient for one record (ENH-201 item 7).
-	overlay, refusals, err := scanTerminalResultsForTC(projectRoot, rec.TestCaseID)
+	// ENH-257 Decision 11: compare the note with the result of its OWN run. A no-run
+	// note is compared with the latest no-run result (the single-TC no-run overlay);
+	// a run note with that run's committed execution result. The no-run scan also
+	// carries the BUG-209 refusals, reported regardless of the note's run as today.
+	noRun, refusals, err := noRunOverlayForTC(projectRoot, rec.TestCaseID)
 	if err != nil {
 		return nil, fmt.Errorf("scanning terminal results: %w", err)
 	}
 	var diags IdentityDiagnostics
 	diags.addResultsRefusals(refusals)
-	return &TriageView{Record: rec, ResultChanged: compareRawResult(rec, overlay), Diagnostics: diags}, nil
+	basis := newTriageChangeBasis(projectRoot, noRun)
+	return &TriageView{Record: rec, ResultChanged: basis.compare(rec), Diagnostics: diags}, nil
+}
+
+// triageChangeBasis computes result_changed_since_triage for a note against the
+// result of its OWN run (ENH-257 Decision 11): a no-run note against the latest
+// no-run result overlay (built once by the caller); a run note against that run's
+// committed execution result, loaded on demand and cached. A run with no readable
+// execution record for the pair -- including when a broken record stops the run
+// load, which show/resolve must survive (tc-a871db4c) -- yields nil ("comparison
+// unavailable"), never an error.
+type triageChangeBasis struct {
+	projectRoot string
+	noRun       map[string]overlayHit
+	runCache    map[string]map[string]overlayHit
+}
+
+func newTriageChangeBasis(projectRoot string, noRun map[string]overlayHit) *triageChangeBasis {
+	return &triageChangeBasis{projectRoot: projectRoot, noRun: noRun, runCache: map[string]map[string]overlayHit{}}
+}
+
+func (b *triageChangeBasis) compare(rec *triage.Record) *bool {
+	var overlay map[string]overlayHit
+	if rec.Run == "" {
+		overlay = b.noRun
+	} else {
+		ov, ok := b.runCache[rec.Run]
+		if !ok {
+			ov = b.loadRun(rec.Run)
+			b.runCache[rec.Run] = ov
+		}
+		overlay = ov
+	}
+	hit, ok := overlay[overlayKey(rec.TestCaseID, rec.Framework)]
+	if !ok {
+		return nil
+	}
+	changed := rec.Snapshot.Result != hit.RawResult
+	return &changed
+}
+
+// loadRun returns the committed-execution-record overlay for one run, or an empty
+// overlay when the records cannot be loaded (a broken record must not stop a show,
+// list or resolve -- Decision 8 / tc-a871db4c). RunView hits carry RawResult.
+func (b *triageChangeBasis) loadRun(run string) map[string]overlayHit {
+	rr, err := LoadRunResults(b.projectRoot, run)
+	if err != nil {
+		return map[string]overlayHit{}
+	}
+	return rr.overlay
 }
 
 // ListTriage enumerates, validates, filters, joins, and orders triage records
@@ -81,7 +133,7 @@ func ShowTriage(projectRoot, testCaseID, framework string) (*TriageView, error) 
 // The result JOIN uses ONE canonical bulk terminal-result scan for the whole
 // project (ENH-201 item 7); it must not scan per test case or per record.
 func ListTriage(projectRoot string, scope *ScopeInfo, valueFilter string, includeResolved bool) ([]TriageView, error) {
-	views, diags, err := ListTriageWithDiagnostics(projectRoot, scope, valueFilter, includeResolved)
+	views, diags, err := ListTriageWithDiagnostics(projectRoot, scope, valueFilter, includeResolved, TriageRunFilter{})
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +155,14 @@ func ListTriage(projectRoot string, scope *ScopeInfo, valueFilter string, includ
 //     record is still diagnosed, and the command exits 1.
 //   - A folder listing selects records through the snapshot's in-scope proven owners;
 //     an Ambiguous ID with an owner in scope is excluded and diagnosed.
-func ListTriageWithDiagnostics(projectRoot string, scope *ScopeInfo, valueFilter string, includeResolved bool) ([]TriageView, IdentityDiagnostics, error) {
+//
+// ENH-271: runFilter narrows the LISTED notes to one run (or to the no-run
+// notes). It is applied after every in-scope record has been read and validated,
+// so a damaged in-scope note still fails the call whichever run it is filed under
+// (Decision 9 / AC11); and before the result overlay is built, so a filter that
+// matches no note reads no stored result and cannot be stopped by a damaged
+// result file (AC7a).
+func ListTriageWithDiagnostics(projectRoot string, scope *ScopeInfo, valueFilter string, includeResolved bool, runFilter TriageRunFilter) ([]TriageView, IdentityDiagnostics, error) {
 	snap, err := testcase.NewSnapshot(projectRoot)
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
@@ -171,6 +230,18 @@ func ListTriageWithDiagnostics(projectRoot string, scope *ScopeInfo, valueFilter
 		resolve = folderTriageResolver
 	}
 
+	// ENH-271: filter to the asked-for run AFTER the fail-closed read above, so a
+	// damaged in-scope note has already failed the call (Decision 9 / AC11). A
+	// filter that matches no note short-circuits BEFORE buildTriageViews builds the
+	// result overlay, so no stored result is read and a damaged result file cannot
+	// stop the empty list (AC7a). The identity diagnostics computed over the scope
+	// are returned unchanged -- the filter narrows what is listed, not what is
+	// checked.
+	recs = filterRecordsByRun(recs, runFilter)
+	if runFilter.Active && len(recs) == 0 {
+		return nil, diags, nil
+	}
+
 	views, refusals, err := buildTriageViews(projectRoot, recs, resolve, valueFilter, includeResolved)
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
@@ -193,7 +264,7 @@ func ListTriageForTC(projectRoot, tcID, valueFilter string, includeResolved bool
 	if err != nil {
 		return nil, err
 	}
-	views, diags, err := ListTriageForTCWithSnapshot(snap, projectRoot, tcID, valueFilter, includeResolved)
+	views, diags, err := ListTriageForTCWithSnapshot(snap, projectRoot, tcID, valueFilter, includeResolved, TriageRunFilter{})
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +287,24 @@ func ListTriageForTC(projectRoot, tcID, valueFilter string, includeResolved bool
 //
 // BUG-209 section 8: the diagnostics carry any refused handoff or results directory
 // from the scan behind the result join, so the caller can warn and exit non-zero.
-func ListTriageForTCWithSnapshot(snap *testcase.Snapshot, projectRoot, tcID, valueFilter string, includeResolved bool) ([]TriageView, IdentityDiagnostics, error) {
+//
+// ENH-271: runFilter narrows the listed notes to one run (or the no-run notes),
+// applied after the fail-closed read of this test case's records and before the
+// result overlay is built (Decision 9 / AC11, AC7a), exactly as the scope list does.
+func ListTriageForTCWithSnapshot(snap *testcase.Snapshot, projectRoot, tcID, valueFilter string, includeResolved bool, runFilter TriageRunFilter) ([]TriageView, IdentityDiagnostics, error) {
 	if oerr := snap.RequireOwnership(tcID); oerr != nil {
 		return nil, IdentityDiagnostics{}, oerr
 	}
 	recs, err := flattenScopedRecords(projectRoot, []string{tcID})
 	if err != nil {
 		return nil, IdentityDiagnostics{}, err
+	}
+	recs = filterRecordsByRun(recs, runFilter)
+	if runFilter.Active && len(recs) == 0 {
+		// Empty diagnostics here (unlike the scope list, which returns the ones it
+		// computed) is correct: this path gathers diagnostics only inside
+		// buildTriageViews, so there are none to return before it runs.
+		return nil, IdentityDiagnostics{}, nil
 	}
 	views, refusals, err := buildTriageViews(projectRoot, recs, snapshotTriageResolver(snap), valueFilter, includeResolved)
 	var diags IdentityDiagnostics
@@ -267,11 +349,56 @@ func flattenScopedRecords(projectRoot string, ids []string) ([]*triage.Record, e
 	}
 	var recs []*triage.Record
 	for _, byFramework := range byTC {
-		for _, rec := range byFramework {
-			recs = append(recs, rec)
+		for _, notes := range byFramework {
+			recs = append(recs, notes...)
 		}
 	}
 	return recs, nil
+}
+
+// TriageRunFilter narrows a triage listing to the notes of one run, or to the
+// notes with no run name (ENH-271). The zero value is inactive: every note
+// passes. It is applied to the records that have already been read and validated
+// for the scope (so a damaged in-scope note still stops the list, Decision 9),
+// and BEFORE the result overlay is built (so a list that matches no note reads no
+// stored result, AC7a).
+type TriageRunFilter struct {
+	// Active turns filtering on. When false the filter is a no-op.
+	Active bool
+	// Run is the run name a note must carry to be kept, used only when NoRun is false.
+	Run string
+	// NoRun keeps only the notes with no run name (rec.Run == "").
+	NoRun bool
+}
+
+// keep reports whether one record passes the filter. An inactive filter keeps
+// every record.
+func (f TriageRunFilter) keep(rec *triage.Record) bool {
+	if !f.Active {
+		return true
+	}
+	if f.NoRun {
+		return rec.Run == ""
+	}
+	return rec.Run == f.Run
+}
+
+// filterRecordsByRun returns the records that pass the run filter, preserving
+// their order. An inactive filter returns recs unchanged. It must run AFTER the
+// fail-closed read of the scope's records (Decision 9 / AC11) and BEFORE the
+// result overlay is built, so a list that matches no note reads no stored result
+// (AC7a).
+func filterRecordsByRun(recs []*triage.Record, f TriageRunFilter) []*triage.Record {
+	if !f.Active {
+		return recs
+	}
+	out := make([]*triage.Record, 0, len(recs))
+	for _, r := range recs {
+		if f.keep(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // buildTriageViews joins each record to the ONE canonical bulk terminal-result
@@ -285,7 +412,11 @@ func buildTriageViews(projectRoot string, recs []*triage.Record, resolve triageR
 	if err != nil {
 		return nil, resultsRefusals{}, fmt.Errorf("scanning wiring records: %w", err)
 	}
-	overlay, refusals := scanTerminalResults(projectRoot, wiringByTC)
+	// ENH-257 Decision 11: each note is compared with the result of its OWN run.
+	// The no-run overlay (built once) backs no-run notes; run notes are compared
+	// against their run's execution records via the basis's cache.
+	noRun, refusals := noRunOverlay(projectRoot, wiringByTC)
+	basis := newTriageChangeBasis(projectRoot, noRun)
 
 	views := make([]TriageView, 0, len(recs))
 	for _, rec := range recs {
@@ -302,7 +433,7 @@ func buildTriageViews(projectRoot string, recs []*triage.Record, resolve triageR
 		if omit {
 			continue
 		}
-		v := TriageView{Record: rec, ResultChanged: compareRawResult(rec, overlay), SpecMissing: specMissing}
+		v := TriageView{Record: rec, ResultChanged: basis.compare(rec), SpecMissing: specMissing}
 		views = append(views, v)
 	}
 
@@ -311,7 +442,10 @@ func buildTriageViews(projectRoot string, recs []*triage.Record, resolve triageR
 		if a.TestCaseID != b.TestCaseID {
 			return a.TestCaseID < b.TestCaseID
 		}
-		return a.Framework < b.Framework
+		if a.Framework != b.Framework {
+			return a.Framework < b.Framework
+		}
+		return a.Run < b.Run
 	})
 	return views, refusals, nil
 }

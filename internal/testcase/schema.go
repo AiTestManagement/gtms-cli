@@ -8,12 +8,13 @@ import (
 	"strings"
 
 	"github.com/adrg/frontmatter"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 	"gopkg.in/yaml.v3"
 )
 
 const testcaseSchemaV2 = "test-case/v2"
 
-var testcaseYAMLFormat = frontmatter.NewFormat("---", "---", yaml.Unmarshal)
+var testcaseYAMLFormat = frontmatter.NewFormat("---", "---", yamldecode.Unmarshal)
 
 // Metadata is the normalized testcase document model. Scalar values retain the
 // exact text authored in YAML, irrespective of the scalar's resolved YAML tag.
@@ -128,6 +129,12 @@ type decodedCandidate struct {
 	fields        map[string]*yaml.Node
 	hasBlock      bool
 	schemaPresent bool
+	// body is the text after the line that closes the frontmatter, exactly as
+	// frontmatter.Parse returns it from the one parse below. It is kept here, on the
+	// unexported decode, and never on DecodeResult or Candidate: the snapshot keeps a
+	// DecodeResult for every candidate, and must not hold every spec's content.
+	// Only ReadOwnedSpec reads it (ENH-286).
+	body []byte
 }
 
 // DecodeCandidate strictly decodes one already-read physical testcase
@@ -155,10 +162,12 @@ func decodeCandidate(data []byte) decodedCandidate {
 	}
 
 	var root yaml.Node
-	if _, err := frontmatter.Parse(bytes.NewReader(data), &root, testcaseYAMLFormat); err != nil {
+	rest, err := frontmatter.Parse(bytes.NewReader(data), &root, testcaseYAMLFormat)
+	if err != nil {
 		doc.result.Failure = malformedYAMLFailure(err.Error())
 		return doc
 	}
+	doc.body = rest
 	if root.IsZero() {
 		doc.fields = map[string]*yaml.Node{}
 		doc.result.Failure = &SchemaFailure{Kind: SchemaFailureMissingSchemaDiscriminator, Key: "gtms_schema", FoundKind: "absent"}
@@ -350,7 +359,7 @@ func renderedScalarValue(cache map[*yaml.Node]string, node *yaml.Node) string {
 	}
 	value := node.Value
 	var resolved any
-	if err := node.Decode(&resolved); err == nil {
+	if err := yamldecode.DecodeNode(node, &resolved); err == nil {
 		value = fmt.Sprintf("%T:%v", resolved, resolved)
 	}
 	cache[node] = value

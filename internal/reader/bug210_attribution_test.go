@@ -28,6 +28,42 @@ func manualErrorTask(target, created string) taskFrontmatter {
 	}
 }
 
+// BUG-236 Decision 13: applyTaskStatus marks HasActivePrimePathExecute for a pending or
+// in-progress Mode-3 (prime-path) execute task, uniformly -- including under --framework agent,
+// where inFlightTaskCounts never counts it and the lifecycle is reverted. The status Next hint
+// leaves such a row out of its working.
+func TestApplyTaskStatus_HasActivePrimePathExecute(t *testing.T) {
+	primeTask := func(status string) taskFrontmatter {
+		return taskFrontmatter{
+			ID:      "task-prime",
+			Type:    "execute",
+			Target:  "tc-22222222",
+			Adapter: "agent-execute",
+			Status:  status,
+			Created: "2026-12-10T12:00:00Z",
+		}
+	}
+
+	for _, status := range []string{"pending", "in-progress"} {
+		entry := &PipelineEntry{TestCaseID: "tc-22222222", RequestedFramework: "agent"}
+		applyTaskStatus(entry, []taskFrontmatter{primeTask(status)})
+		assert.True(t, entry.HasActivePrimePathExecute,
+			"a %s prime-path execute task must set HasActivePrimePathExecute under --framework agent", status)
+	}
+
+	// A completed prime-path task, and a non-Mode-3 (script) active task, do not set it.
+	done := &PipelineEntry{TestCaseID: "tc-22222222"}
+	applyTaskStatus(done, []taskFrontmatter{primeTask("complete")})
+	assert.False(t, done.HasActivePrimePathExecute, "a completed prime-path task is not active")
+
+	script := &PipelineEntry{TestCaseID: "tc-22222222"}
+	applyTaskStatus(script, []taskFrontmatter{{
+		ID: "task-s", Type: "execute", Target: "tc-22222222", Adapter: "act",
+		Status: "in-progress", Created: "2026-12-10T12:00:00Z",
+	}})
+	assert.False(t, script.HasActivePrimePathExecute, "a non-Mode-3 execute task does not set the prime-path flag")
+}
+
 // Scenario (a)+(b): an fx pass followed by a later reserved-adapter manual error.
 // The explicit fx view must remain pass/complete -- the manual error is excluded.
 func TestApplyTaskStatus_ManualErrorDoesNotOverrideFxView(t *testing.T) {

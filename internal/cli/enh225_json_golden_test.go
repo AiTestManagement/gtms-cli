@@ -100,7 +100,7 @@ func TestENH225_StatusJSONGolden(t *testing.T) {
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, scope, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, scope, true, "", false, false, "", nil, false))
 	assertGoldenJSON(t, "status.json", buf.Bytes())
 }
 

@@ -556,6 +556,7 @@ func tier1Vars(ac *AdapterContext) map[string]string {
 		"context_file":     ac.ContextFile,
 		"guides":           ac.Guides,
 		"environment":      ac.Environment,
+		"run":              ac.RunName,
 		"tc_ids":           ac.TestCaseIDs,
 		"tc_name":          ac.TestCaseName,
 	}

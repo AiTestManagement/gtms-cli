@@ -2198,17 +2198,17 @@ func TestBUG162_ManualExecutionLastRunAt_TieBreakByFilename(t *testing.T) {
 	// Two valid candidates with EQUAL completed_at -> greatest-lexical filename wins.
 	writeExecutionResult(t, root, "task-aaaa1111", "tc-tie", "manual", "pass", "2026-07-30T12:00:00Z")
 	writeExecutionResult(t, root, "task-zzzz9999", "tc-tie", "manual", "pass", "2026-07-30T12:00:00Z")
-	got := manualExecutionLastRunAt(root, "tc-tie", "pass")
+	got, _, _, _ := manualExecutionLastRunAt(root, "tc-tie", "pass")
 	assert.Equal(t, "2026-07-30T12:00:00Z", got,
 		"equal completed_at is deterministic (filename tie-break), never mtime-dependent")
 
 	// An outcome that does not match any candidate yields no timestamp.
-	assert.Empty(t, manualExecutionLastRunAt(root, "tc-tie", "skipped"),
-		"an outcome that matches no candidate must return empty")
+	gotSkip, _, _, _ := manualExecutionLastRunAt(root, "tc-tie", "skipped")
+	assert.Empty(t, gotSkip, "an outcome that matches no candidate must return empty")
 	// A non-manual candidate is not eligible.
 	writeExecutionResult(t, root, "task-bats0001", "tc-bats", "bats", "pass", "2026-07-30T12:00:00Z")
-	assert.Empty(t, manualExecutionLastRunAt(root, "tc-bats", "pass"),
-		"a non-manual framework must not satisfy the manual join")
+	gotBats, _, _, _ := manualExecutionLastRunAt(root, "tc-bats", "pass")
+	assert.Empty(t, gotBats, "a non-manual framework must not satisfy the manual join")
 }
 
 func TestBUG162_WiredManualSelectionSupersedes(t *testing.T) {

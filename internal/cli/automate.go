@@ -61,6 +61,11 @@ Adapter execution:
 			cfg := GetConfig()
 			root := GetProjectRoot()
 
+			// ENH-275 Decision 10: refuse --framework agent before anything is written.
+			if err := refuseReservedFramework(frameworkFlag); err != nil {
+				return err
+			}
+
 			// Validate: git repo exists and git can be run (ENH-189)
 			if err := requireGitRepo(ctx, root, notARepoHintDefault); err != nil {
 				return err
@@ -228,15 +233,43 @@ Adapter execution:
 			}
 
 			if err != nil {
-				// BUG-171: render command-specific guidance when the framework
-				// has no configured execute adapter, instead of leaking the raw
-				// internal invocation chain to Cobra. The error task + result
-				// contract are already produced by the invoker (error lifecycle
-				// preserved); we only own the presentation here.
+				// BUG-171 / BUG-183: render command-specific guidance for the two
+				// typed Tier 0 built-in automate prerequisite failures, instead of
+				// leaking the raw internal invocation chain to Cobra. The error
+				// task + result contract are already produced by the invoker
+				// (error lifecycle preserved); we only own the terminal
+				// presentation here, and we print the SAME diagnostic the bulk
+				// pre-flight (runBulkAutomate) prints for each condition.
 				var mae *adapter.MissingExecuteAdapterError
-				if errors.As(err, &mae) {
+				var unsupported *adapter.UnsupportedAutomateFrameworkError
+				switch {
+				case errors.As(err, &mae):
+					// CODEX-001 (out of scope here, BUG-171 behaviour): this
+					// branch has the same latent issue as the unsupported case
+					// below -- it would print the clean guidance even if the
+					// summary was replaced by a cancel/timeout or had a
+					// persistence-failure note appended, hiding that disclosure.
+					// Left unchanged under this record; tracked separately.
 					renderMissingExecuteAdapter(mae, target)
 					return output.AsDisplayed(err)
+				case errors.As(err, &unsupported):
+					// BUG-183: unsupported framework -- headline only, no hint.
+					// No action can make an unsupported framework work, so there
+					// is nothing to name. Print the typed message
+					// (unsupported.Error()), never err.Error(), which still
+					// carries the internal "Adapter invocation failed:" wrap.
+					//
+					// CODEX-001: substitute the clean headline ONLY when the
+					// invoker's summary is the unmodified canonical wrap. If the
+					// run was cancelled/timed out, or a handoff-persist or
+					// task-move failure appended disclosure to the summary, that
+					// disclosure must not be hidden behind the headline -- fall
+					// through to `return err` so cobra surfaces the full summary.
+					if adapter.SummaryIsCanonicalWrap(err) {
+						output.Errorf(unsupported.Error(), "")
+						return output.AsDisplayed(err)
+					}
+					return err
 				}
 				return err
 			}
@@ -306,14 +339,18 @@ func runBulkAutomate(cmd *cobra.Command, root string, folder string, adapterFlag
 	// validate ONCE before the loop, emit one diagnostic, and create no per-TC
 	// task/result/artefact/wiring state. CheckTier0AutomatePrereqs centralises
 	// the ordering (framework support FIRST, then canonical runner) and the
-	// tier gate, so the CLI never branches on tier and never diverges from what
-	// the single-TC invoke would report:
+	// tier gate, so the CLI never branches on tier. Both target forms print the
+	// SAME terminal diagnostic for each condition (BUG-183 closed the single-TC
+	// unsupported-framework gap):
 	//   - unsupported framework (e.g. cypress) -> the established
 	//     unsupported-framework diagnostic (adding a runner cannot help);
 	//   - supported framework with no runner   -> BUG-171's missing-runner
 	//     guidance (renderMissingExecuteAdapter).
-	// Not applicable for Tier 1/2 adapters or for framework ""/"manual" (the
-	// helper returns nil), so a Tier 1 bulk run still iterates.
+	// What the two forms persist differs BY DESIGN and is not part of "same":
+	// this pre-flight writes nothing, whereas the single-TC form invokes and so
+	// leaves one error task + one error result contract (BUG-183 Owner
+	// Decision). Not applicable for Tier 1/2 adapters or for framework
+	// ""/"manual" (the helper returns nil), so a Tier 1 bulk run still iterates.
 	if prereqErr := adapter.CheckTier0AutomatePrereqs(cfg, resolved, framework); prereqErr != nil {
 		var unsupported *adapter.UnsupportedAutomateFrameworkError
 		var mae *adapter.MissingExecuteAdapterError

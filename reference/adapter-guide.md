@@ -130,6 +130,8 @@ gtms execute tc-a1b2c3d
 4. GTMS writes the outcome to the result handoff `.gtms/results/<task>.handoff.yaml` (`status`, `result`, `summary`) plus a per-test row `gtms/execution/<task>--<tc>.results.yaml`. The wiring record is not mutated by execute.
 5. Task file moves to `gtms/tasks/complete/` or `gtms/tasks/error/`
 
+**`executed_by` is GTMS-owned, not an adapter field.** GTMS works out who ran the test when the execute starts -- the `--executed-by` flag, then the `GTMS_EXECUTED_BY` environment variable, then the checkout's git `user.name` -- and writes that name on the committed execution record (`gtms/execution/*.results.yaml`, top-level `executed_by`) so it travels with the repository. The same worked-out name is put back on the result handoff: an `executed_by` an adapter wrote into its handoff is **replaced** by the name GTMS worked out, a dropped line is restored, and when no name could be worked out an adapter-written `executed_by` is removed -- on the handoff and on the record alike. An adapter is therefore not a source of this name; a runner that knows the operator identity sets `GTMS_EXECUTED_BY` before the run. An import records no `executed_by`: it does not know who ran the tests.
+
 **Manual result recording (via the prime pipeline):**
 
 ```bash
@@ -753,11 +755,11 @@ These variables are available in **Tier 1 `command:` templates** via `{variable_
 |----------|-------------|------|---------------|
 | `{prompt}` | Fully assembled prompt (template + context) | **Unbounded** | All (if `prompt-template` set) |
 | `{reference}` | The `--reference` flag value (e.g. `JIRA-456`, `REQ-123`). This value flows through to the prompt template and typically ends up as the `requirement:` field in generated test case frontmatter -- which is what `gtms map` uses to group test cases by requirement. Choose a stable, human-readable identifier. | Short | create (empty for automate/execute) |
-| `{testcase}` | The target argument — ID only (for full content use `{testcase_content}`) | Short | automate, execute |
+| `{testcase}` | The target argument — ID only (for full content use `{testcase_content}`) | Short | automate, execute, prime |
 | `{testcase_content}` | Full content of the test case file | **Unbounded** | automate |
 | `{output_dir}` | Output directory path | Short | All |
 | `{artefact_file}` | Path to the automation artefact file (resolved from the wiring record's `artefact` field) | Short | execute |
-| `{testcase_file}` | Path to the test case markdown file (resolved from `findTestCaseSource`) | Short | automate, execute |
+| `{testcase_file}` | Path to the test case markdown file (resolved from `findTestCaseSource`) | Short | automate, execute, prime |
 | `{prompt_template}` | Path to prompt template file | Short | All (if set) |
 | `{branch}` | Git branch associated with this task. For sync adapters: the current project branch at invocation time (empty if not in a git repo or on detached HEAD). For async adapters: a constructed task branch (`feature/{command}-{target}`). | Short | All |
 | `{repo}` | Repository identifier from config. Reserved value `no-origin-remote` when init could not resolve an origin remote -- see the note below the table. | Short | All |
@@ -766,12 +768,13 @@ These variables are available in **Tier 1 `command:` templates** via `{variable_
 | `{project_root}` | Absolute path to project root | Short | All |
 | `{work_dir}` | Project-root (worktree) base handed to the adapter for reference. NOT the run cwd -- set `working-dir` for that. | Short | All |
 | `{focus}` | `--focus` flag value | Short | create |
-| `{context}` | Content of `--context-file` flag file | **Unbounded** | create, automate |
-| `{context_file}` | Absolute path to file specified by `--context-file` flag | Short | create, automate |
-| `{guides}` | Concatenated content of all `.md` files from `guide-dir` | **Unbounded** | create, automate (if `guide-dir` set) |
+| `{context}` | Content of `--context-file` flag file | **Unbounded** | create, automate, prime |
+| `{context_file}` | Absolute path to file specified by `--context-file` flag | Short | create, automate, prime |
+| `{guides}` | Concatenated content of all `.md` files from `guide-dir` | **Unbounded** | All (if `guide-dir` set) |
 | `{prompt_file}` | Path to assembled prompt temp file (`.gtms/tmp/{task-id}-prompt.md`) | Short | All (if `prompt-template` set) |
-| `{environment}` | `--env` flag value -- an environment label GTMS records on the run and passes through; the adapter may act on it, GTMS does not route on it | Short | automate, execute |
-| `{output_subdir}` | Test case's subfolder under `gtms/test/cases/` (e.g. `cwd-scoping/`). Includes trailing `/` when non-empty, empty string for root-level test cases. Available in prompt templates for informational use. **Do not use to prefix `<gtms-file>` filenames** — GTMS automatically routes streamed files to the correct subdirectory (see [Subdirectory Routing](#subdirectory-routing)). | Short | automate, execute (empty for create) |
+| `{environment}` | `--env` flag value -- an environment label GTMS records on the run and passes through; the adapter may act on it, GTMS does not route on it | Short | prime, automate, execute |
+| `{run}` | `--run` flag value (its effective value on execute: taken from the primed result file when the flag is omitted) -- a run label GTMS records on the records and passes through; the adapter may act on it, GTMS does not route on it | Short | execute, prime |
+| `{output_subdir}` | Test case's subfolder under `gtms/test/cases/` (e.g. `cwd-scoping/`). Includes trailing `/` when non-empty, empty string for root-level test cases. Available in prompt templates for informational use. **Do not use to prefix `<gtms-file>` filenames** — GTMS automatically routes streamed files to the correct subdirectory (see [Subdirectory Routing](#subdirectory-routing)). | Short | automate, execute (empty for create; on execute, the non-manual/automation path only -- manual execute blanks it) |
 | `{tc_ids}` | Comma-separated list of 20 pre-generated test case IDs in `tc-{8hex}` format. Use these IDs for generated test case files so they follow the GTMS naming convention. | Short | create |
 | `{tc_name}` | Optional name from the second positional argument (e.g. `gtms create login user-can-login` → `user-can-login`). Empty if not provided. | Short | create |
 
@@ -783,26 +786,26 @@ These variables are available in **Tier 1 `command:` templates** via `{variable_
 
 A `prompt-template` file (any tier) is assembled from a **different, smaller set** of 16 placeholders before it is delivered to the adapter. This is not the command-template set above: `{prompt}`, `{prompt_file}`, `{prompt_template}`, `{task_id}`, `{work_dir}`, `{repo}`, `{project_root}`, and `{result_file}` are **command-only** (several are self-referential and could never resolve inside a prompt), while `{framework}` is **prompt-only**. Do not assume a variable from the table above works in a prompt template.
 
-| Placeholder | Description | Size |
-|-------------|-------------|------|
-| `{artefact_file}` | Path to the automation artefact file. | Short |
-| `{branch}` | Git branch associated with the task. | Short |
-| `{context}` | Content of the `--context-file` flag file. | **Unbounded** |
-| `{context_file}` | Absolute path to the `--context-file` file. | Short |
-| `{environment}` | `--env` flag value -- an environment label GTMS records and passes through; GTMS does not route on it. | Short |
-| `{focus}` | `--focus` flag value. | Short |
-| `{framework}` | Target framework name, from the `--framework` flag or the adapter's `framework` config. **Prompt-only** -- not a Tier 1 command-template variable. | Short |
-| `{guides}` | Concatenated `.md` guide files from `guide-dir`, each XML-wrapped. | **Unbounded** |
-| `{output_dir}` | Output directory path. | Short |
-| `{output_subdir}` | Test case's subfolder under `gtms/test/cases/` (trailing `/` when non-empty). Informational only -- do not use it to prefix `<gtms-file>` filenames. | Short |
-| `{reference}` | The `--reference` flag value (create). | Short |
-| `{tc_ids}` | Comma-separated list of pre-generated `tc-{8hex}` IDs (create). | Short |
-| `{tc_name}` | Optional `[name]` positional argument (create). The one placeholder that spans both surfaces -- see [`{tc_name}` and AI-Adapter Semantics](#tc_name-and-ai-adapter-semantics) for the two-surface rule; do not restate it inline. | Short |
-| `{testcase}` | Target test case ID only (use `{testcase_content}` for the body). | Short |
-| `{testcase_content}` | Full content of the test case file. | **Unbounded** |
-| `{testcase_file}` | Path to the test case markdown file. | Short |
+| Placeholder | Description | Size | Populated for |
+|-------------|-------------|------|---------------|
+| `{artefact_file}` | Path to the automation artefact file. | Short | execute |
+| `{branch}` | Git branch associated with the task. | Short | All |
+| `{context}` | Content of the `--context-file` flag file. | **Unbounded** | create, automate, prime |
+| `{context_file}` | Absolute path to the `--context-file` file. | Short | create, automate, prime |
+| `{environment}` | `--env` flag value -- an environment label GTMS records and passes through; GTMS does not route on it. | Short | prime, automate, execute |
+| `{focus}` | `--focus` flag value. | Short | create |
+| `{framework}` | Target framework name, from the `--framework` flag or the adapter's `framework` config. **Prompt-only** -- not a Tier 1 command-template variable. | Short | automate, execute, prime |
+| `{guides}` | Concatenated `.md` guide files from `guide-dir`, each XML-wrapped. | **Unbounded** | All (if `guide-dir` set) |
+| `{output_dir}` | Output directory path. | Short | All |
+| `{output_subdir}` | Test case's subfolder under `gtms/test/cases/` (trailing `/` when non-empty). Informational only -- do not use it to prefix `<gtms-file>` filenames. | Short | automate, execute (empty for create; on execute, the non-manual/automation path only -- manual execute blanks it) |
+| `{reference}` | The `--reference` flag value (create). | Short | create |
+| `{tc_ids}` | Comma-separated list of pre-generated `tc-{8hex}` IDs (create). | Short | create |
+| `{tc_name}` | Optional `[name]` positional argument (create). The one placeholder that spans both surfaces -- see [`{tc_name}` and AI-Adapter Semantics](#tc_name-and-ai-adapter-semantics) for the two-surface rule; do not restate it inline. | Short | create |
+| `{testcase}` | Target test case ID only (use `{testcase_content}` for the body). | Short | automate, execute, prime |
+| `{testcase_content}` | Full content of the test case file. | **Unbounded** | automate |
+| `{testcase_file}` | Path to the test case markdown file. | Short | automate, execute, prime |
 
-> These 16 keys are the authoritative `promptVars` set (`internal/adapter/invoker.go`). The "Short vs Unbounded" split matters for template ordering -- see [Prompt Template Authoring](#prompt-template-authoring).
+> The "Populated for" column follows the same convention as the Tier 1 and Tier 2 tables: it names the commands that set a meaningful value (`All` = every command), and every placeholder is otherwise substituted with an empty string. These 16 keys are the authoritative `promptVars` set (`internal/adapter/invoker.go`), bound to the declaration in `internal/adapter/varcontract.go` (BUG-144). The "Short vs Unbounded" split matters for template ordering -- see [Prompt Template Authoring](#prompt-template-authoring).
 
 #### Injected values are data, not templates
 
@@ -998,11 +1001,11 @@ These variables are exported to Tier 2 scripts:
 | `GTMS_TASK_ID` | Generated task ID (e.g. `task-a3f72b1`) | Short | All |
 | `GTMS_COMMAND` | Command that triggered the adapter (e.g. `create`) | Short | All |
 | `GTMS_REFERENCE` | The `--reference` flag value (e.g. `JIRA-456`, `REQ-123`). This value flows through to the prompt template and typically ends up as the `requirement:` field in generated test case frontmatter -- which is what `gtms map` uses to group test cases. Choose a stable, human-readable identifier. | Short | create (empty for automate/execute -- use `GTMS_TESTCASE` instead) |
-| `GTMS_TESTCASE` | The target argument — ID only (for full content use `GTMS_TESTCASE_CONTENT`) | Short | automate, execute |
+| `GTMS_TESTCASE` | The target argument — ID only (for full content use `GTMS_TESTCASE_CONTENT`) | Short | automate, execute, prime |
 | `GTMS_TESTCASE_CONTENT` | Full content of the test case file | **Unbounded** | automate |
 | `GTMS_OUTPUT_DIR` | Output directory path | Short | All |
 | `GTMS_ARTEFACT_FILE` | Path to the automation artefact file (resolved from the wiring record's `artefact` field) | Short | execute |
-| `GTMS_TESTCASE_FILE` | Path to the test case markdown file (resolved from `findTestCaseSource`) | Short | automate, execute |
+| `GTMS_TESTCASE_FILE` | Path to the test case markdown file (resolved from `findTestCaseSource`) | Short | automate, execute, prime |
 | `GTMS_PROMPT_TEMPLATE` | Path to prompt template file | Short | All (if set) |
 | `GTMS_BRANCH` | Git branch associated with this task. For sync adapters: the current project branch (empty if not in a git repo or on detached HEAD). For async adapters: a constructed task branch (`feature/{command}-{target}`). | Short | All |
 | `GTMS_REPO` | Repository identifier from config. Reserved value `no-origin-remote` when init could not resolve an origin remote (same contract as the Tier 1 `{repo}` note above). | Short | All |
@@ -1010,15 +1013,16 @@ These variables are exported to Tier 2 scripts:
 | `GTMS_WORK_DIR` | The task's working-directory base handed to the adapter for reference -- the worktree path when the command created one, else the project root. NOT the process cwd (that is set from the resolved run directory: project root, or the `working-dir` subdir). Distinct from `GTMS_PROJECT_ROOT`. | Short | All |
 | `GTMS_RESULT_FILE` | Path to the result contract YAML file | Short | All |
 | `GTMS_FOCUS` | `--focus` flag value | Short | create |
-| `GTMS_CONTEXT` | Content of `--context-file` flag file | **Unbounded** | create, automate |
-| `GTMS_CONTEXT_FILE` | Absolute path to file specified by `--context-file` flag | Short | create, automate |
-| `GTMS_GUIDES` | Concatenated content of all `.md` files from `guide-dir` | **Unbounded** | create, automate (if `guide-dir` set) |
+| `GTMS_CONTEXT` | Content of `--context-file` flag file | **Unbounded** | create, automate, prime |
+| `GTMS_CONTEXT_FILE` | Absolute path to file specified by `--context-file` flag | Short | create, automate, prime |
+| `GTMS_GUIDES` | Concatenated content of all `.md` files from `guide-dir` | **Unbounded** | All (if `guide-dir` set) |
 | `GTMS_PROMPT_FILE` | Path to assembled prompt temp file (`.gtms/tmp/{task-id}-prompt.md`) | Short | All (if `prompt-template` set) |
-| `GTMS_ENVIRONMENT` | `--env` flag value -- an environment label GTMS records on the run and passes through; the adapter may act on it (e.g. choose a target host or deployment), GTMS does not route on it | Short | automate, execute |
-| `GTMS_OUTPUT_SUBDIR` | Test case's subfolder under `gtms/test/cases/` (e.g. `cwd-scoping/`). Includes trailing `/` when non-empty, empty string for root-level test cases. | Short | automate, execute (empty for create) |
+| `GTMS_ENVIRONMENT` | `--env` flag value -- an environment label GTMS records on the run and passes through; the adapter may act on it (e.g. choose a target host or deployment), GTMS does not route on it | Short | prime, automate, execute |
+| `GTMS_RUN` | `--run` flag value (its effective value on execute: taken from the primed result file when the flag is omitted) -- a run label GTMS records on the records and passes through; the adapter may act on it, GTMS does not route on it | Short | execute, prime |
+| `GTMS_OUTPUT_SUBDIR` | Test case's subfolder under `gtms/test/cases/` (e.g. `cwd-scoping/`). Includes trailing `/` when non-empty, empty string for root-level test cases. | Short | automate, execute (empty for create; on execute, the non-manual/automation path only -- manual execute blanks it) |
 | `GTMS_TC_IDS` | Comma-separated list of 20 pre-generated test case IDs in `tc-{8hex}` format. Use these IDs for generated test case files so they follow the GTMS naming convention. | Short | create |
 | `GTMS_TC_NAME` | Optional name from the second positional argument (e.g. `gtms create login user-can-login` → `user-can-login`). Empty if not provided. | Short | create |
-| `GTMS_RESULT_TEMPLATE` | Path to the manual result template file. Manual `prime` adapters stamp this template into the manual records dir; manual `execute` adapters use it as the source-of-truth schema reference for validation. | Short | prime, execute (manual-execute adapter only) |
+| `GTMS_RESULT_TEMPLATE` | Path to the filled manual result file for the target test case, in the manual records dir. The shipped manual `execute` script validates it and records it as the artefact. Despite the name it is not a template: `prime` adapters use `GTMS_TEMPLATE_FILE` and `GTMS_OUTPUT_FILE` instead. | Short | execute (manual-execute adapter only) |
 | `GTMS_RESULT_VALUE` | Pre-parsed `result:` field value from the user-edited manual result YAML (`pass` / `fail` / `skip`, or empty if the user hasn't filled it in). Validated by GTMS before the script sees it; the script just needs to read this and write it to the handoff contract. | Short | execute (manual-execute adapter only) |
 | `GTMS_RESULT_TESTCASE` | Pre-parsed `test_case_id:` field from the manual result YAML (echoed back to confirm the file matches the target TC). | Short | execute (manual-execute adapter only) |
 | `GTMS_RESULT_TESTCASE_HASH` | Pre-parsed `test_case_hash:` field — SHA-256 of the test case spec at prime time. The adapter compares it to the current spec hash to surface drift. | Short | execute (manual-execute adapter only) |
@@ -1027,7 +1031,7 @@ These variables are exported to Tier 2 scripts:
 | `GTMS_TC_PRIORITY` | TC frontmatter `priority:` snapshot, copied at prime time. | Short | prime (manual-prime adapter) |
 | `GTMS_TEST_TYPE` | TC frontmatter `test_type:` snapshot, copied at prime time. | Short | prime (manual-prime adapter) |
 | `GTMS_RESULT_FRAMEWORK` | Pre-parsed `framework:` field from the manual result YAML (always `manual` for the shipped adapter; reserved for future framework-tagged manual records). | Short | execute (manual-execute adapter only) |
-| `GTMS_TESTCASE_HASH` | 16-hex (truncated SHA-256) of the test case spec content, computed by GTMS at prime time and stamped into the manual result template. Distinct from `GTMS_RESULT_TESTCASE_HASH` (which is the value parsed back out of the filled manual result file). | Short | prime (manual-prime adapter) |
+| `GTMS_TESTCASE_HASH` | 16-hex (truncated SHA-256) of the test case spec content, computed by GTMS at prime time and stamped into the manual result template. Distinct from `GTMS_RESULT_TESTCASE_HASH` (which is the value parsed back out of the filled manual result file). | Short | prime, execute (manual adapters: prime stamps the prime-time hash, manual execute records the current spec hash for drift) |
 | `GTMS_TEMPLATE_FILE` | Path to the role-specific template GTMS hands the adapter: a testcase template under `gtms/test/templates/` for create, a result template for prime. The shipped scripts read it and fall back to a built-in heredoc when unset. | Short | create, prime |
 | `GTMS_OUTPUT_FILE` | Path for the single stamped output file the prime adapter writes. | Short | prime (manual-prime adapter) |
 | `GTMS_FORCE` | Set to `true` only when `--force` was passed; unset otherwise. Manual-prime consults it to permit overwriting an existing result file. | Short | prime, automate |
@@ -1085,7 +1089,7 @@ created: 2025-02-12T10:30:00Z
 status: pending
 ```
 
-Your script should update it with outcome fields. The simplest approach is to overwrite the file, preserving the GTMS-set fields (`task`, `command`, `target`, `adapter`, `mode`, `created`) and adding the outcome fields:
+Your script should update it with outcome fields. The simplest approach is to overwrite the file and add the outcome fields. GTMS owns five identity fields -- `task`, `command`, `adapter`, `mode` and `created` -- and restores its own values for them after your script returns, so you do not have to write them back (if you do, GTMS's values win). Carrying them through, as the example does, keeps the file self-describing and is still recommended:
 
 ```bash
 cat > "${GTMS_RESULT_FILE}" <<EOF
@@ -1097,14 +1101,14 @@ mode: sync
 created: ${GTMS_CREATED:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
 status: complete
 result: pass
-artefact: path/to/output/file.md
+artefact: "path/to/output/file.md"
 attempts: 1
 summary: "Generated 3 test cases"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 ```
 
-> **Note:** `status: complete` requires a `result:` field. For a create/automate adapter that completed its stage, write `result: pass`; the orthogonal `result:` axis carries the outcome while `status:` carries adapter execution state. The `created` field is the timestamp when GTMS originally invoked the adapter. If you overwrite the full file, carry this value through rather than replacing it. The `completed` field is the one your script should set to the current time.
+> **Note:** `status: complete` requires a `result:` field. For a create/automate adapter that completed its stage, write `result: pass`; the orthogonal `result:` axis carries the outcome while `status:` carries adapter execution state. The `created` field is the timestamp when GTMS originally invoked the adapter; it is one of the five GTMS-owned identity fields, so GTMS restores its own value whether you carry it through, omit it, or write something else. On a create/automate/prime contract the `completed` field is the one your script should set to the current time; on an execute contract GTMS owns `completed` too (ENH-254) and replaces whatever you write -- see the execute rule below.
 
 If your script doesn't update the result contract, GTMS falls back to exit code handling (exit 0 = complete, non-zero = error) **for `create`, `automate` and `prime`**. This means simple create/automate/prime scripts that just need pass/fail don't need to touch the result contract at all. **A synchronous Tier 2 `execute` adapter is different: it MUST write a terminal status** -- see the execute rule below.
 
@@ -1140,7 +1144,13 @@ In normal operation this prevents the false pass where an execute adapter that e
 
 After `gtms execute` fails while saving its result, run `gtms reset <tc-id>` and execute the test case again, or pass `--force` to the bulk run, before trusting that framework's row or an already-passing skip. A read-only handoff is no longer one of the ways to reach these cases: GTMS replaces a read-only handoff and keeps it read-only.
 
-**`completed` is supplied when omitted.** Your execute adapter does not have to set `completed:`. When a synchronous Tier 2 execute adapter returns a *valid terminal* contract (`status: complete`/`error`/with a terminal `result`) that omits `completed`, GTMS stamps `completed` with the current time after validation. An adapter-provided `completed` is authoritative and left unchanged. This keeps the dashboard's "already passing" check working: `gtms execute` over a folder reads `completed` to decide a test case is already green and skip it, so without the stamp a conforming adapter that reported `status: complete`/`result: pass` but no `completed` would be re-run on every bulk pass. The stamp never rescues a missing, unreadable, malformed or non-terminal contract -- those still fail closed per the rules above. If GTMS cannot durably save `completed`, or any other field it owns on the contract, the run fails instead of being recorded as a pass.
+**`completed` is GTMS's own on an execute contract (ENH-254).** GTMS owns and restores `completed` on every execute contract: whatever your execute adapter writes there is replaced with the time GTMS recorded the result, on complete, error and skip alike, synchronous and asynchronous, and on every recovery path. You do not need to set `completed:` -- and setting it has no effect on an execute contract. (This supersedes the earlier ENH-188 rule that an adapter-provided `completed` was authoritative.) The dashboard's "already passing" check and the "latest result" choice no longer depend on an adapter's clock. If GTMS cannot durably save `completed`, or any other field it owns, the run fails instead of being recorded as a pass. On a `create`, `automate` or `prime` contract `completed` is unchanged -- your script still sets it as before.
+
+**`executed_at` records when the test actually ran (ENH-254).** Separately from `completed` (when GTMS recorded the result), an execute result can carry `executed_at:` -- the time the test ran. Supply it when you import a past result so the dashboard sits on the right date: either pass `gtms execute --executed-at <RFC3339-with-zone>`, or, in a Tier 2 execute adapter, write `executed_at:` in the handoff (your value wins over the flag, so an importer can give each test its own time). It must be a full RFC3339 time with a zone (`Z` or an offset); fractional seconds are allowed; GTMS stores it in whole-second UTC. A past time is accepted; a time more than 5 minutes after GTMS records the result is rejected. A bad `executed_at` from an adapter makes that one result an error (`status: error`, no result) naming the field -- GTMS never swaps in the current time and carries on. Omit the key entirely to record no supplied time (a live run); an empty, null, numeric, boolean, list or mapping value is a bad value, not "omitted". `gtms prime` has no `--executed-at`.
+
+`executed_at` can be written with or without quotes: `executed_at: 2026-11-26T17:07:00Z` and `executed_at: "2026-11-26T17:07:00Z"` mean the same. A bare date such as `2026-11-26` is still refused.
+
+GTMS drops `executed_at` from an error it records itself. Those are the errors from an invalid, unreadable or unfinished contract, or from a bad `executed_at`. The time such an error ran is the time GTMS recorded it, so a failed import shows as the latest result and cannot hide behind an older pass.
 
 ### How GTMS Discovers Tier 2 Output Files
 
@@ -1159,7 +1169,7 @@ GTMS unifies both patterns when reporting back to the CLI:
 
 **Wiring for a Tier 2 automate skeleton.** The built-in `agent-automate` and `manual-automate` write `artefact-hash: pending`, so the first execute hashes the filled-in script. A Tier 2 automate adapter's wiring instead records the hash of whatever file the adapter produced -- usually a skeleton the agent or tester fills in afterwards. Under the default `execute.on-script-change: accept`, the first `gtms execute` after the script is filled in accepts the change and runs it, so no `gtms link --refresh` is needed. Under `refuse`, that first execute refuses with `was not run because its automation script changed`; confirm the filled-in script with `gtms link --refresh <tc> --framework <fw>` before executing.
 
-**You don't need to put the file path in `artefact:`.** The contract's `artefact:` field is informational — GTMS discovers files via streaming or scanOutputDir, not by parsing `artefact:`. Setting it is fine and recommended for downstream traceability, but absolute Windows paths like `C:\Users\...\file.md` will fail YAML parsing if unquoted; prefer relative paths or omit the field.
+**You don't need to put the file path in `artefact:`.** The contract's `artefact:` field is informational -- GTMS discovers files via streaming or scanOutputDir, not by parsing `artefact:`. Setting it is fine and recommended for downstream traceability, but **always write it as a YAML-safe double-quoted scalar** (see the examples above). An unquoted value is a YAML plain scalar, and YAML ends a plain scalar at a space followed by `#`, so a path under a folder named like `qa #1` is silently truncated to `qa`; a leading `&`, `*`, `!`, `[`, `{` or `-`, or a `: ` inside the path, can change the meaning or break the parse; and an absolute Windows path like `C:\Users\...\file.md` fails to parse unquoted. Quote the value and, for paths that may contain a backslash or a double quote, escape those two characters first -- the scaffolded adapter scripts do this with a small `yaml_escape` helper (`\` -> `\\`, `"` -> `\"`) and emit `artefact: "$(yaml_escape "$VAR")"`. Prefer relative paths, or omit the field.
 
 ### Best For
 
@@ -1177,10 +1187,25 @@ GTMS unifies both patterns when reporting back to the CLI:
 # gtms/adapters/my-create.sh
 set -e
 
+# yaml_escape: make a value safe inside a YAML double-quoted scalar
+# (backslash, double quote, tab and CR are escaped; a Windows path stays intact).
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # Do the work
 my-tool generate --source "${GTMS_REFERENCE}" --out "${GTMS_OUTPUT_DIR}"
 
-# Report success (preserve GTMS-set fields, add outcome fields)
+# Report success (add outcome fields; GTMS restores the five identity fields it owns)
 cat > "${GTMS_RESULT_FILE}" <<EOF
 task: ${GTMS_TASK_ID}
 command: ${GTMS_COMMAND}
@@ -1189,7 +1214,7 @@ adapter: my-create
 mode: sync
 status: complete
 result: pass
-artefact: ${GTMS_OUTPUT_DIR}
+artefact: "$(yaml_escape "${GTMS_OUTPUT_DIR}")"
 attempts: 1
 summary: "Test cases generated for ${GTMS_REFERENCE}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -1255,7 +1280,7 @@ target: ${GTMS_TESTCASE}
 adapter: github-actions
 mode: async
 status: ${RESULT_STATUS}
-artefact: results/runs/${RUN_ID}/
+artefact: "results/runs/${RUN_ID}/"
 summary: "Workflow ${RUN_ID}: ${CONCLUSION}"
 log: https://github.com/${GTMS_REPO}/actions/runs/${RUN_ID}
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -1280,12 +1305,21 @@ The `manual-execute` adapter has two implementations: a **Tier 0 Go built-in** a
 
 **Validation contract (Go-side, before the script runs):** GTMS parses the result YAML with `yaml.v3` and rejects malformed files with field-named errors:
 
-- Missing required field (`test_case_id`, `test_case_hash`, `framework`, `result`) → names the field that's missing
-- Invalid `result:` value (anything other than `pass` / `fail` / `skip` or empty) → names the value that was typed
-- Malformed `test_case_hash` (not a 16-char hex string) → rejects with format error
-- Missing result file at the expected path → directs the user to `gtms prime tc-X --framework manual`
+- Missing required field (`test_case_id`, `test_case_hash`, `framework`, `result`) -> names the field that's missing
+- Invalid `result:` value (anything other than `pass` / `fail` / `skip` or empty) -> names the value that was typed
+- Malformed `test_case_hash` (not a 16-char hex string) -> rejects with format error
+- Invalid `run:` value (text that breaks the run-name rule, or a number, list or mapping) -> names the file and the rule. `run` is optional: an empty or null value means no run name
+- Missing result file at the expected path -> directs the user to `gtms prime tc-X --framework manual`
+- `environment:` value that is not text (a list, a mapping, a number or a yes/no value) -> names the file and asks for quotes
+- A `--run` value that differs from the `run:` in the file (unless `--reassign-run` is given, which moves the result to the named run), or an `--env` value that differs from the `environment:` in the file -> names the test case and the value in the file
+- A `run:` line gone from the file, when GTMS can see that the test case's latest completed prime was under a run and no `--run` is given -> names the run. Passing that run with `--run` records the result under it
+- Steps and evidence fields -> a fault in one field is reported as `<file>: step <n>: <field> ...` inside a step, or `<file>: <field> ...` outside one. In outline, what is accepted: `steps` absent, null, an empty list or a list (other values, an empty string among them, are refused); each step that is not null has `step` and `name`, neither empty, and `status` exactly `pass`, `fail` or `skip`; a step's `notes`, and `executed_by` and `skip_reason`, are single values, not lists or mappings; `defect`, in a step or at the top, is a list of single values, even for one entry. `internal/evidence/shape.go` is the full rule. A file whose steps or evidence fields the YAML reader cannot take (an anchor that contains itself, for example) is refused with `<file>: steps could not be read: <reason>` or `<file>: evidence could not be read: <reason>`; that form names no step, even when the fault is inside one
+- Order: the `run:` and `environment:` checks come first. The check of the steps and evidence fields runs only on a file that passed them, is valid YAML and passes the four contract-field checks; otherwise the earlier error is the one reported
 
-Validation errors flow through the standard error path: `status: error` handoff, task moves to `gtms/tasks/error/`, pipeline records built — same lifecycle any other adapter uses.
+The checks end in one of two ways:
+
+- **Nothing written.** The `run:`, `environment:`, step and evidence-field checks run before GTMS creates anything. A refusal leaves no task file, no result contract and no execution record, and the result file is not changed. Fix the file and run the same command again; there is no task to reset. In a folder run the test case is reported as `not run` with the reason, the others still run, and `--fail-fast` does not stop on it.
+- **Errored task.** The other checks (a missing contract field, an empty or invalid `result:`, a `test_case_id` or `framework` that does not match, a malformed `test_case_hash`, a file that is not valid YAML, a missing result file) run inside the adapter and take the standard error path: `status: error` handoff, task moves to `gtms/tasks/error/`, an error execution record is written -- same lifecycle any other adapter uses. In a folder run it counts as errored and stops `--fail-fast`.
 
 **Drift diagnostic:** the script SHA-256s the test case spec at execute time and compares against the `test_case_hash:` baked in at prime time. If they diverge, an idempotent diagnostic block is appended to the result file (it's not rejected — drift may be intentional). The block is removed cleanly on the next prime if the user re-stamps.
 
@@ -1323,6 +1357,22 @@ Only one is shown. Precedence: a non-manual `--framework` first, even when the c
 
 - If the save is refused, or other writers keep replacing the handoff through the retry limit, the run fails with no execution record, and GTMS does not rebuild over that handoff.
 - If both write attempts fail for an ordinary reason, the task moves to `error` and no execution record is written. The script's original, contradictory handoff stays on disk, so readers can still attribute it to its non-manual framework, and a later bulk run of that framework can treat a pass in it as already passing. Run `gtms reset <tc-id>` and re-run the test, or pass `--force` to the bulk run, before trusting that row. Unlike the general Tier 2 execute rule, these adapters do not write an error execution record after such a failure.
+
+**The evidence copy is GTMS-owned.** When one of these adapters records a manual result (`pass`, `fail` or `skip`), GTMS keeps a copy of the manual result file beside that result's execution record, at `gtms/execution/<task-id>--<tc-id>.manual-result.yaml`. A script does not write the copy and cannot change it:
+
+- The copy is the file as GTMS read it before the adapter ran. Anything the script changes in the live file under `gtms/manual/records/` during the execute is not in the copy. With `--reassign-run`, GTMS rewrites the `run:` line before it reads the file, so the copy carries the new run name.
+- The copy and the execution record are saved together or not at all. If either cannot be saved, the execute fails, the task moves to `error`, and neither file is left. The message is `could not save the manual result and its evidence (<path>): <cause>`. This differs from an automated framework's result, where a failure to write the execution record is a warning.
+- A result GTMS records as an error gets no copy.
+
+`gtms status <tc-id> --run <name>` reads the copy back. So does `gtms compare` when its target is a single test case, and `gtms compare --json` for every pair it prints; a folder or whole-project `gtms compare` table shows results only. See "Reading a previous run (`--run`)" in USER-GUIDE.md.
+
+**`run` is GTMS-owned too.** This holds for every execute and prime adapter, not only these four. `gtms create` and `gtms automate` have no `--run`: GTMS neither supplies nor owns `run` there, and the run contract and the `{run}` / `GTMS_RUN` variables apply to execute and prime only.
+
+- **In a handoff.** GTMS replaces any `run` an adapter writes into `$GTMS_RESULT_FILE` with the effective run name. When there is no run name, GTMS removes the key.
+- **In a manual result file.** A valid run name is used. An empty or null value means no run name. Anything else is refused at execute: text that breaks the run-name rule, a number, a list or a mapping.
+- **From a prime adapter.** With `gtms prime --run <name>`, GTMS adds the `run:` line to the result file itself after the prime adapter finishes successfully, so a prime adapter does not need to write it. An adapter may write `run:` itself, but only the same name. A different name, or a value that is not a valid name, fails the prime. If GTMS cannot write the line, the prime fails too; it never reports success with the name missing. `gtms prime --run` with an asynchronous prime adapter is refused before anything is written. With no `--run`, GTMS does not check the file at prime: a `run:` the adapter wrote is checked when execute reads it.
+
+A `run` key that a manual result file or a handoff already carried before GTMS owned it is now read as a run name when it is a valid name written as text. An old handoff with any other `run` value is read as having no run name. A manual result file with any other `run` value is refused at execute. Records with no `run` key read as before, and none of them is rewritten.
 
 **Errors stay on the manual view.** An error task from any of the four does not change a wired framework's view in `status`, `map`, `gaps` or `triage`. It shows with `--framework manual`, and on a test case that has no wiring. This applies to error tasks written before this rule, too.
 
@@ -1392,6 +1442,10 @@ The Tier 2 `manual-prime` adapter receives these environment variables when invo
 | `GTMS_BRANCH` | Current git branch name | Short | prime |
 | `GTMS_FORCE` | `true` if `--force` was passed, empty otherwise | Short | prime |
 | `GTMS_RESULT_FILE` | Path to the handoff contract (`.gtms/results/{task-id}.handoff.yaml`) | Short | prime |
+| `GTMS_RUN` | `--run` flag value, empty when none was given. GTMS writes the `run:` line into the stamped file itself; the script does not | Short | prime |
+| `GTMS_ENVIRONMENT` | `--env` flag value, empty when none was given. GTMS writes the `environment:` line into the stamped file itself; the script does not | Short | prime |
+
+**The stamped file is edited in place.** Whoever fills it -- a person, an agent, or a tool of your own -- changes the `result:` line, adds steps and notes, and leaves every other line as GTMS wrote it. A fill step that writes the whole file again drops lines GTMS wrote for itself: the `test_case_hash`, and the `run:` and `environment:` lines of the contract block. `gtms execute` refuses a file that lost its `run:` line when it can see that the test case was primed under a run. The name recorded for the result does not come from this file either: GTMS works it out when the execute starts, in the order given under "`executed_by` is GTMS-owned, not an adapter field" above, and an adapter cannot change it.
 
 ### Result-Contract Output Shape for Manual Adapters
 
@@ -1484,7 +1538,7 @@ A six-week gap in the manual pipeline: the `manual-execute` adapter had been sta
 
 - **Sibling renderer, not shared.** Each user-facing command gets its own `format{Command}Output` helper in `internal/cli/`. `gtms prime` initially reused `formatAutomateOutput`, which baked "Automated" / "Automation created" wording into prime output. The fix introduces `formatPrimeOutput` alongside it. Cost of duplication is low; cost of mutating a shared renderer to suit two callers later is high. Companion: a `whatHappened{Command}` text builder in `internal/cli/guidance.go` for the Next-block body.
 - **Per-key fallback in `LoadGuidance`.** Existing projects with a hand-customised `.gtms/guidance.yaml` would lose `Next:` text for any newly-added command unless `LoadGuidance` merges in defaults for missing keys. The merge policy: user file wins on every key it sets; `DefaultGuidance()` fills any missing keys. New pipeline commands inherit this for free as long as both default sources include their key.
-- **Status-hint resolver matches the real resolver.** Any helper that previews "what command would the user run next" (`statusHint`, `adapterHint`, `shouldRewriteToPrime`) must resolve adapters using the rules in `internal/adapter/resolver.go` `Resolve()` — or a strict subset. If `Resolve()` would error out (no default, no `--adapter`, non-visibility command), the hint helper must fall through to a generic suggestion rather than picking a "first registered" via map iteration. The canonical guard shape is `shouldRewriteToPrime()` (`internal/cli/status.go`): rewrite fires only when `defaults.{command} == <target>`, OR there is exactly one registered adapter under that command group and it is the target. Anything looser produces non-deterministic hints (Go map iteration order is unstable) in ambiguous multi-adapter projects.
+- **Status hints never depend on map order.** A helper that previews "what command would the user run next" (`statusHint`, `noFilterStatusHint`, `shouldRewriteToPrime`, `adapterHint` in `internal/cli/status.go`) must give the same hint on every run, so it never picks an adapter by iterating a Go map (the iteration order is unstable). A hint that names an adapter must name one the command would accept. When no `--framework` is given, one hint is printed for the whole list, not one per test case, and the rows are taken in this order whatever order they are listed in: a test case with nothing automated first, then a linked script that has not been run, then a primed test case with an empty result. What the helpers do for each: (1) For a test case with nothing automated, `shouldRewriteToPrime()` chooses between the `gtms prime` hint and the `gtms automate` hint. With `defaults.automate` set, it follows the `framework` of the adapter that default names: `framework: manual` gives the prime hint, and any other framework, no framework or no such entry gives the automate hint. One exception is kept from before: a `defaults.automate` of `manual-prime` gives the prime hint whatever framework its entry has. With no `defaults.automate`, the older rules apply: the prime hint when the only automate adapter is `manual-prime`, when `defaults.prime` is `manual-prime`, or when the only prime adapter is `manual-prime`. (2) When the automate hint is the one printed and there is no `defaults.automate`, `adapterHint()` names the first automate adapter in alphabetical order (`--adapter <name>`), and none when the project has no automate adapter. (3) A linked script that has not been run gets `gtms execute <tc-id>` with no adapter name, because `gtms execute` takes the adapter from the link record. (4) A primed test case with an empty result and no link (`isPrimedEmptyRow()`) gets `gtms execute <tc-id> --adapter manual-execute`; a row whose execute is pending, running or errored is not such a row and adds no hint.
 
 ### Lessons: stable testcase-hash field as a wiring-split prerequisite
 
@@ -1508,6 +1562,7 @@ One change thickened the manual result template from three sections to four, res
 - **Value-first snippets when the template owns the key.** The template ships `result:` (empty value); the `gtms-pass` / `gtms-fail` / `gtms-skip` snippets emit the value first (`pass\nexecuted_by: ...\nexecuted_at: ...`) so the tester places the cursor after `result: ` and expands. The snippets do NOT re-emit `result:`. Rule of thumb: when scaffold and snippet both touch the same field, the side stamped at scaffold time owns the key; the side expanded at edit time owns the value. Both touching the key is a duplicated-key bug.
 - **Pre-release schema tightening, called out explicitly.** One change reshaped `defect:` from a scalar to a YAML list. Files authored against the earlier scalar snippet became editor-invalid. We took it as an intentional pre-1.0 tightening, documented in `RELEASES.md` (Unreleased), with trivial remediation (wrap the scalar in a single-item list). The alternative -- accepting both shapes with `["array", "string"]` -- would entrench the wrong shape long-term. **When tightening pre-1.0, call it out; don't absorb it silently.**
 - **Section ordering -- free-form last.** The unbounded-length section (`steps:`) goes last so short, fixed-shape metadata (`branch:`) isn't pushed below it. Section order in the template: `GTMS contract` -> `OVERALL RESULT` -> `Optional metadata` -> `Steps`. This generalises: any scaffolded artefact with one free-form section and several fixed-shape sections should put the free-form one last.
+- **The `run:` line lives in the contract block (BUG-249).** After `gtms prime --run <name>`, GTMS writes the `run:` line in the `GTMS contract (do not edit)` block (directly after `framework:` in a file stamped from the shipped template; an adapter that has already written the line keeps its place) -- the line is GTMS's, so it belongs inside the fenced block, not out under `Steps`. A file stamped by an older GTMS carries the line at the end; GTMS reads it there and never moves it. Keeping it in the contract block means a rewrite that preserves the block preserves the run, and steps appended at the end of the file no longer break the line. On execute, a file that lost the line is refused (naming the run) when GTMS can see the test case's latest completed prime was under a run.
 
 ---
 
@@ -1517,17 +1572,19 @@ This slice wired the reader, dashboard, gap, and bulk-execute surfaces to the ma
 
 ### Reader Sub-State (additive, no breaking change)
 
-A new field `ManualCoverage string` (`"prepared"` | `"recorded"` | `""`) is added with `omitempty` to four reader types:
+A field `ManualCoverage string` is carried on four reader types. It takes four values, or `""` when the test case has no manual result file: `"prepared"` (stamped, no result yet), `"filled"` (a result typed in that `gtms execute` has not recorded), `"recorded"` (the file matches a result `gtms execute` recorded) and `"unknown"` (a result typed in, and GTMS cannot tell whether it was recorded). In JSON the value appears as `manual_coverage` in `gtms gaps --json` and `gtms map --json` only. `gtms status --json` does not print `manual_coverage`; it carries the same value as `manual_result_state` on the `manual` framework entry, and so does `gtms map --json`.
 
 - `PipelineEntry` (used by `gtms status`)
 - `PipelineDetailEntry` (used by `gtms status -r --detail`)
 - `GapEntry` (used by `gtms gaps`)
 - `MapEntry` (used by `gtms map`)
 
-Folder summaries gain two `omitempty` int fields:
+Folder summaries carry four `omitempty` int fields, one for each value:
 
-- `ManualPrepared` — TCs in this folder that have a manual record with `result:` empty
-- `ManualRecorded` -- TCs in this folder that have a manual record with `result:` populated (`pass | fail | skipped`)
+- `ManualPrepared` (`manual_prepared`) -- TCs in this folder whose manual result file has `result:` empty
+- `ManualFilled` (`manual_filled`) -- TCs whose result is typed into the file and not recorded by `gtms execute`
+- `ManualRecorded` (`manual_recorded`) -- TCs whose result `gtms execute` recorded. It no longer counts every file with `result:` populated
+- `ManualUnknown` (`manual_unknown`) -- TCs whose result is typed in and whose recording GTMS cannot confirm
 
 **Existing fields are unchanged.** `NoAutomation` semantics are preserved byte-for-byte — manual-only TCs still classify as `NoAutomation` because manual is an on-ramp. The new sub-state is the disambiguator inside the `NoAutomation` group, not a replacement for it.
 
@@ -1561,7 +1618,7 @@ What changes is observability: a primed-but-not-executed TC is now visibly disti
 3. Updates `test_case_hash:` to the new value; removes any "drift detected" diagnostic block left by `manual-execute-script.sh`.
 4. Returns. The manual-execute adapter is **not** invoked. The automation record is **not** rewritten.
 
-`gtms prime --force` (destructive overwrite) is unchanged -- that path is an explicit reset signal that wipes both the result file and any prior outcome.
+`gtms prime --force` (destructive overwrite) is unchanged -- that path is an explicit reset signal that wipes both the live result file and any prior outcome in it. A result already recorded keeps its execution record and its evidence copy under `gtms/execution/`.
 
 ---
 
@@ -1747,7 +1804,12 @@ One case deliberately stays a warning: while an asynchronous task is still runni
 | `summary` | Adapter | No | Human-readable outcome description |
 | `log` | Adapter / GTMS | No | Raw adapter output (stdout + stderr) or a pointer (URL/path) to it. On the contract the adapter-facing field is `log:`; when the pipeline builds the committed record it lands in the record's `notes:` field (renamed from `log:`). Surfaced via `gtms status <tc-id>` for fail/error results. Capped at 64 KB in the committed record -- oversize logs spill to `.gtms/logs/{task-id}.log` (transient, gitignored) and the record stores the spill path in `notes-spill:`. Tier 1 failure paths get this filled in automatically; Tier 2 scripts should write a `log: \|` block -- the canonical heredoc shape is given under Result Reporting. |
 | `warnings` | Adapter | No | List of non-fatal warning strings the adapter wants surfaced to the user. GTMS merges these into the CLI output alongside any internally-generated warnings. Example: `warnings:\n  - "prompt template missing guides section"`. Adapters that don't populate this field see zero behaviour change. **Note:** anything an adapter writes to stderr is also surfaced via the same warning channel on sync invocations -- see "Adapter Stderr -> Warnings" below. Both channels can be used together; contract warnings render before stderr-derived ones with no collision. |
-| `completed` | Adapter | No | Timestamp when work finished |
+| `completed` | GTMS (execute) / Adapter (create, automate, prime) | No | When GTMS recorded the result. On an execute contract GTMS owns it and replaces whatever the adapter writes (ENH-254); on create/automate/prime the adapter sets it to the current time. |
+| `executed_at` | Adapter / GTMS | No | Execute only (ENH-254): the time the test ran, as distinct from `completed`. A Tier 2 execute adapter may write it (full RFC3339 with a zone; stored whole-second UTC); its value wins over `gtms execute --executed-at`. Omit for a live run. A bad value errors the result. |
+| `run` | GTMS | No | Execute and prime only: the run name from `--run` (on execute, the effective name: taken from the primed result file when the flag is omitted). GTMS owns it: whatever an adapter writes is replaced with the effective run name, and the key is removed when there is no run name. Read the name from `{run}` / `GTMS_RUN`; do not write it. |
+| `environment` | GTMS | No | The environment name from `--env` (on execute, the effective name: taken from the primed result file when the flag is omitted). On `execute` and `prime` GTMS owns it: whatever an adapter writes is replaced with the effective name, and the key is removed when there is none. On `automate` nothing changed: GTMS does not replace or remove an adapter's value there. Read the name from `{environment}` / `GTMS_ENVIRONMENT`; do not write it. |
+
+**The committed execution record is not the adapter's to write.** For every execute GTMS builds `gtms/execution/<task-id>--<tc-id>.results.yaml` from the contract and from what it knows itself. It adds `run`, `executed_by`, `environment`, `artefact_hash` (a script's result) or `test_case_hash` (a prime-path result), `git_commit`, `git_dirty` and, on the result row, `result_reported`. An adapter cannot set or change any of them. The record's `artefact` is the test file the test case is linked to, whatever path the adapter reported in the contract's `artefact` field; for a prime-path result it is the manual result file. `result_reported` is `true` when the adapter reported a `result:` and `false` when the run ended without one. `USER-GUIDE.md` ("Execution result files") describes each field and when it is absent.
 
 ### Status and Result Values (orthogonal contract)
 
@@ -1773,11 +1835,34 @@ execute adapter whose tests ran but failed writes `status: complete` +
 |--------|---------|----------|
 | `pass` | the test ran and passed | `pass` |
 | `fail` | the test ran and failed (framework ran the tests, one or more failed) | `fail` |
-| `skip` | the test was skipped at runtime (for BATS every TAP result line was `ok N # skip ...`). Renders as `⊘` on the dashboard; the pipeline maps contract `result: skip` -> committed record `result: skipped`. | `skipped` |
+| `skip` | the test was skipped at runtime (for BATS, at least one TAP result line carried the skip marker; see the BATS skip-marker note below). Renders as `⊘` on the dashboard; the pipeline maps contract `result: skip` -> committed record `result: skipped`. | `skipped` |
 | `error` | the test could not run | `error` |
 
 Emit `result:` only when it is non-empty (see the shipped `bats-runner.sh`
 conditional heredoc for the reference pattern).
+
+> **BATS skip-marker rule (BUG-197).** The shared TAP classifier
+> `gtms/adapters/lib/bats-tap.sh` (sourced by `bats-runner.sh` and the remote
+> runners) decides whether an `ok` line is a skip by a single rule: the line is a
+> skip when, and only when, it carries a **skip marker** -- a space, then `#`,
+> then a space, then the word `skip` in any letter case, then either the end of
+> the line or a space. Whatever follows the marker is the reason; a titleless
+> skip is `ok 10 # skip`. The runners take their summary skip count from the same
+> classifier (`count_bats_skips`), so a run's `result:` and its summary can never
+> disagree. `gtms init --force --preset bats` refreshes both the runner and this
+> classifier when they are pristine shipped copies; a copy you have edited, and a
+> v0.2.0 project's original pair, are kept and the corrected files are written
+> beside them as `<file>.gtms-new` to apply by hand.
+>
+> **Leftover case.** BATS prints a test title verbatim and does not escape a `#`
+> in it, so a passing test whose title itself ends with, or contains, the marker
+> in that exact form -- for example `@test "plain title ends with # skip"` or
+> `@test "handles # skip lines well"` -- is indistinguishable in the TAP text
+> from a real skip with no reason, and is still recorded as a skip. To avoid it,
+> quote the text in the title (`'# skip'`) or reword the title so the marker form
+> does not appear. A title that merely mentions the text in a non-marker form --
+> quoted, with no space before the `#`, or with something other than a space or
+> the line end after `skip` -- is correctly recorded as a pass.
 
 > **Tier 1 by default:** without `fail-exit-codes:` (see next subsection), a Tier 1 adapter can only produce `complete` (exit 0) or `error` (any non-zero). All assertion failures look identical to "couldn't run." Reach for `fail-exit-codes:` when your framework's exit code already encodes the distinction (BATS, Jest, pytest, RSpec all use exit 1 for "tests ran and failed"); reach for Tier 2 when you need to inspect framework output (TAP/JUnit) before deciding.
 
@@ -1860,7 +1945,7 @@ On a `result: fail` or `status: error` result, the adapter's raw output is persi
   EOF
   ```
 
-  The runners that `gtms init` ships (`bats-runner.sh`, `playwright-runner.sh`) write this exact shape from v0.3.3. Releases v0.2.0 through v0.3.2 shipped the bare `log: |` form. In an existing project, either change the runner's two `log: |` lines to `log: |2` (this fixes only the log block; an older runner keeps every other pre-v0.3.3 behaviour, including the Playwright exit-code classification), or run `gtms init --force` with the preset: that refreshes a pristine recognised older runner in place and writes a `.gtms-new` companion beside an edited or unrecognised one. It also rewrites `gtms.config`, after saving the old file as `gtms.config.bak` (or the next free `gtms.config.bak.N`) and naming the backup, so re-apply your customisations from that backup afterwards. Line endings do not matter: a pristine runner checked out with CRLF line endings is still recognised. For the bats preset the recognised older runner is the one shipped by v0.3.0 through v0.3.2; the v0.2.0 bats runner is not recognised. See the user guide's `gtms init` section for the full contract.
+  The runners that `gtms init` ships (`bats-runner.sh`, `playwright-runner.sh`) write this exact shape from v0.3.3. Releases v0.2.0 through v0.3.2 shipped the bare `log: |` form. In an existing project, either change the runner's two `log: |` lines to `log: |2` (this fixes only the log block; an older runner keeps every other pre-v0.3.3 behaviour, including the Playwright exit-code classification), or run `gtms init --force`: GTMS refreshes with the project's recorded or detected preset (`project.preset` in `gtms.config`, or detected and recorded on first refresh of an older project), so you need not name it; that refreshes a pristine recognised older runner in place and writes a `.gtms-new` companion beside an edited or unrecognised one. The refresh keeps your `gtms.config` and merges it: only keys that are new are added, and your adapters, defaults and comments stay as you wrote them. A backup (`gtms.config.bak`, or the next free `gtms.config.bak.N`) is written, and named in the output, only when the merge changes the file. Line endings do not matter: a pristine runner checked out with CRLF line endings is still recognised. For the bats preset GTMS recognises two older runners: the one shipped by v0.3.0 through v0.3.2, which has the bare `log: |` block, and the one shipped by v0.3.3 through v0.4.1, which already writes `log: |2`. An unedited copy of either is upgraded in place to the current runner, but only when the TAP classifier `lib/bats-tap.sh` is current after the same refresh; when it is not, the runner is kept and gets the companion. The v0.2.0 bats runner is not recognised. See the user guide's `gtms init` section for the full contract.
 
 - **Tier 1 adapters** get `log:` filled in automatically on failure. GTMS captures stdout + stderr from the process and writes them into the result contract (stderr leads when both are present — most frameworks emit the error line to stderr). The mechanism fires for both the `fail` and `error` branches of the `fail-exit-codes:` mapping.
 
@@ -1943,7 +2028,7 @@ Files that don't match the `tc-{8hex}-*.md` naming pattern (e.g. `notes.txt`, `c
 
 **Stale-header hint.** When a violation is one of the four header reasons -- `no frontmatter block`, `missing schema discriminator`, `malformed or empty schema discriminator`, or `unsupported schema version` -- the summary ends with one line naming the producer:
 
-- A shipped producer (the built-in's `test/templates/manual-testcase.template.md` or `agent-testcase.template.md`, or the scaffolded `manual-create-script.sh` / `agent-create-script.sh`, under the active GTMS folder): `the invalid header was produced by <file>. Run gtms init --force --preset <preset>, replacing <preset> with manual, bats, or playwright -- use the preset originally used for this project.`
+- A shipped producer (the built-in's `test/templates/manual-testcase.template.md` or `agent-testcase.template.md`, or the scaffolded `manual-create-script.sh` / `agent-create-script.sh`, under the active GTMS folder): `the invalid header was produced by <file>. Run gtms init --force to refresh this project's scaffold with its recorded or detected preset.`
 - The demo create adapter: `the invalid header was produced by _demo/adapters/create-demo.sh; refresh it with gtms init --force --demo.`
 - Any other create adapter: `the <adapter> create adapter (script <path>) wrote a spec without a valid test-case/v2 header; update the adapter so its output declares gtms_schema: "test-case/v2".` (without the `(script ...)` part for a `command:` adapter). GTMS does not suggest `gtms init` here: a custom adapter must emit `gtms_schema: "test-case/v2"` itself, and refreshing the scaffold does not change it.
 
@@ -2182,7 +2267,7 @@ my-tool generate --output "${GTMS_OUTPUT_DIR}/tc-f1a2b3c-login.md"
 # Report paths in result contract
 cat > "${GTMS_RESULT_FILE}" <<EOF
 ...
-artefact: gtms/test/cases/tc-f1a2b3c-login.md
+artefact: "gtms/test/cases/tc-f1a2b3c-login.md"
 EOF
 ```
 
@@ -2342,7 +2427,7 @@ When designing templates, know which variables are short (safe anywhere) and whi
 
 | Category | Variables | Typical size |
 |----------|-----------|-------------|
-| **Short** | `{reference}`, `{testcase}`, `{focus}`, `{task_id}`, `{branch}`, `{repo}`, `{output_dir}`, `{artefact_file}`, `{testcase_file}`, `{prompt_template}`, `{context_file}`, `{prompt_file}`, `{tc_ids}`, `{tc_name}`, `{output_subdir}`, `{environment}` | Under 200 chars |
+| **Short** | `{reference}`, `{testcase}`, `{focus}`, `{task_id}`, `{branch}`, `{repo}`, `{output_dir}`, `{artefact_file}`, `{testcase_file}`, `{prompt_template}`, `{context_file}`, `{prompt_file}`, `{tc_ids}`, `{tc_name}`, `{output_subdir}`, `{environment}`, `{run}` | Under 200 chars |
 | **Unbounded** | `{context}`, `{guides}`, `{prompt}`, `{testcase_content}` | Hundreds to thousands of lines |
 
 > **Note:** `{framework}` is available in **prompt templates** (via the prompt assembler in `invoker.go`) but is **not** a Tier 1 command template variable or Tier 2 environment variable. It does not appear in the `tier1.go` vars map or the `tier2.go` env var list. Use it in prompt templates to specify the target test framework (e.g. "playwright", "pytest"). The value comes from the `--framework` flag or the adapter's `framework` config field — see [Framework Resolution Order](#framework-resolution-order).
@@ -2752,7 +2837,7 @@ mode: sync
 created: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 status: complete
 result: pass
-artefact: output.md
+artefact: "output.md"
 attempts: 1
 summary: "Work completed"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -2768,7 +2853,7 @@ adapters:
       script: gtms/adapters/my-adapter.sh
 ```
 
-**Important:** If your script uses `cat >` to overwrite the result contract, include ALL fields — the GTMS-prepopulated values are gone. If you only need pass/fail, skip the result contract and just `exit 0` or `exit 1` — GTMS handles the rest.
+**Important:** If your script uses `cat >` to overwrite the result contract, you only need the outcome fields (`status`, `result`, `summary`, and the others your adapter owns). GTMS owns `task`, `command`, `adapter`, `mode` and `created` and restores its own values for them after your script returns, so a replaced contract with just the outcome fields is recorded and shown correctly. Writing the full set is still fine and keeps the file self-describing. If you only need pass/fail, skip the result contract and just `exit 0` or `exit 1` -- GTMS handles the rest.
 
 **When you need Tier 2:** GitHub Actions triggers (start workflow, capture run ID), multi-tool pipelines (linter -> generator -> formatter), custom result parsing (JUnit XML), retry logic -- and **execute adapters that need to distinguish a test failure (`result: fail`) from an adapter error (`status: error`)** (see [Status and Result Values](#status-and-result-values-orthogonal-contract) for the pattern).
 
@@ -2776,8 +2861,25 @@ adapters:
 
 Execute adapters often need to extract a summary from framework-native output (JUnit XML, NUnit XML, TAP). Here's a pattern for JUnit/NUnit XML -- the most common format. (The shipped `playwright-runner.sh` deliberately does NOT do this; add it when you want a per-test tally rather than a bare pass/fail.)
 
+> **Execution vs import.** On the execute path an adapter reads its tool's output and reports the result, as here -- GTMS does not parse JUnit XML or any other format during execution (ADR-020, ADR-008). The one exception is `gtms import`, a separate command that reads a JUnit XML file a tool has already written and records its results without running anything (ADR-026). `gtms import` never runs an adapter; it treats the framework as a label on the command. If you have a saved JUnit file from a run that happened elsewhere, use `gtms import` instead of writing an adapter to replay it.
+
 ```sh
 #!/bin/sh
+# yaml_escape: make a value safe inside a YAML double-quoted scalar
+# (backslash, double quote, tab and CR are escaped; a Windows path stays intact).
+yaml_escape() {
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "\\\\")
+      gsub(/"/,  "\\\"")
+      gsub(/\t/, "\\t")
+      gsub(/\r/, "\\r")
+      if (NR > 1) printf "\\n"
+      printf "%s", $0
+    }
+  '
+}
+
 # Run the test framework, capture output
 npx playwright test "${GTMS_ARTEFACT_FILE}" --reporter=junit > "${TMPDIR}/results.xml" 2>&1
 EXIT=$?
@@ -2810,7 +2912,7 @@ mode: sync
 created: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 status: ${STATUS}
 result: ${RESULT}
-artefact: ${TMPDIR}/results.xml
+artefact: "$(yaml_escape "${TMPDIR}/results.xml")"
 summary: "${SUMMARY}"
 completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
@@ -3228,7 +3330,7 @@ When writing fixture files for `gtms execute` tests: (1) a wiring record must ex
 A `---` line (YAML document separator) inside the `log:` block used to end the document early: the contract was silently truncated, the result stayed on its previous value, and the dashboard showed the wrong state. GTMS now neutralises document separators inside block scalar content before parsing the contract, so raw tool output containing `---` (Pester's ANSI output is a common source) is safe to write to `log:`. Write the block as `log: |2` (see [Diagnostic log payload](#diagnostic-log-payload)); the separator handling is independent of the indentation indicator.
 
 **`--framework` filter scopes bulk execute:**
-`gtms execute -r --adapter remote-bats-lean` (or with explicit `--framework bats`) skips TCs without a matching framework record quietly -- the skip is silent in text output (em-dashes for AUTOMATE / EXECUTE / LAST RESULT). Framework is resolved from the `--framework` flag or the adapter config's `framework:` field. The skip applies even with `--force` -- `--force` re-runs eligible TCs but does not attempt executions that cannot succeed. The folder-summary views (`status`, `gaps`) also respect `--framework`: `2/3 AUTOMATED` under a framework filter means 2 of 3 TCs in that folder have a record for the selected framework. Per-TC detail views still fall back to any available record when no framework match exists (strict per-TC filtering applies only with an explicit `--framework`). **`--json` consumers** can distinguish "no records anywhere" from "records exist under other frameworks" via per-TC `available_frameworks` (sorted list) and folder-level `framework_mismatch` (count) -- these are wired through the reader data layer. Text rendering is unchanged by design.
+`gtms execute -r --adapter remote-bats-lean` (or with explicit `--framework bats`) skips TCs without a matching framework record quietly -- the skip is silent in text output (em-dashes for AUTOMATE / EXECUTE / LAST RESULT). Framework is resolved from the `--framework` flag or the adapter config's `framework:` field. The skip applies even with `--force` -- `--force` re-runs eligible TCs but does not attempt executions that cannot succeed. The folder-summary views (`status`, `gaps`) also respect `--framework`: `2/3 AUTOMATED` under a framework filter means 2 of 3 TCs in that folder have a record for the selected framework. Per-TC detail views still fall back to any available record when no framework match exists (strict per-TC selection applies only with an explicit `--framework`, and only to the screen views). **`--framework` selects; it does not prune.** In `gtms status --json` and `gtms map --json`, each TC still lists every framework it has evidence for under `frameworks[]`, in name order, with or without the flag. `selected_framework` names the framework the view chose, or is `null` when the TC has nothing under the one you asked for. So a script reads the `frameworks[]` entry whose `framework` matches the one it asked for (or equals `selected_framework`), never `frameworks[0]` -- the first entry can be a different framework's result. **`--json` consumers** can also distinguish "no records anywhere" from "records exist under other frameworks" via per-TC `available_frameworks` (sorted list, in `gtms map --json`) and folder-level `framework_mismatch` (count, in the bare `gtms status --json` and `gtms gaps --json` folder summaries) -- these are wired through the reader data layer. Text rendering is unchanged by design.
 
 **Same BATS + Pester coverage on one TC:**
 A single TC can carry wiring records for multiple frameworks -- `tc-xxx--bats.wiring.yaml` and `tc-xxx--pester.wiring.yaml` coexist. Automate twice with different `--adapter` values (e.g. `--adapter bats` then `--adapter pester`) to produce both. Each framework's `gtms execute` runs independently, and `gtms status --framework <name>` selects the right record. There is currently no single-command execute that dispatches per-TC to the correct framework adapter.
@@ -3326,7 +3428,7 @@ The execute pipeline is keyed on the wiring record -- `gtms/automation/wiring/<t
 - When `gtms execute` is invoked from inside a parent `bats` run — common during dogfood / acceptance suites that build fixture projects and exercise the real adapter — the parent prepends its internal `$BATS_LIBEXEC` to PATH and exports `BATS_*` vars. PATH lookup then resolves `bats` to the libexec entry script, which expects helpers only the user-facing wrapper sources. Direct invocation fails with `bats_readlinkf: command not found` and `//bats-core/validator.bash: No such file or directory`, and the contract gets `status: error` with summary "Malformed or missing TAP output". The fix lives in `gtms/adapters/bats-runner.sh` (and the embedded scaffold template): unset `BATS_LIBEXEC BATS_ROOT BATS_CWD BATS_TMPDIR BATS_ROOT_PID BATS_VERSION` and strip `*/libexec/bats-core` entries from `PATH` before invoking `bats`. **Authors of any new adapter that shells out to a tool that may have been invoked by a parent process** (Pester invoking pwsh, Playwright invoking node, npm-installed tools that put `libexec` on PATH) should consider the same defensive scrub.
 
 **Orthogonal contract vocabulary -- replaces the legacy `status:` overloads:**
-- The result contract has two orthogonal axes: `status:` carries adapter-execution state (`pending | in-progress | complete | error`); `result:` carries test outcome (`pass | fail | skip | error`). Legacy `status: fail` and `status: skipped` are **retired and rejected** by validation. Both `bats-runner.sh` and all four `remote-bats-*` wrappers write the orthogonal form. **When authoring specs**: assert `status: complete` + `result: pass` for pass cases; `status: complete` + `result: fail` for fail; `status: complete` + `result: skip` for skip; `status: error` for adapter crash (with `result:` empty). **When asserting on the automation record**: `result: pass/fail/skipped/error` (note the pipeline maps contract `result: skip` → record `result: skipped`). Single-TC execute exits 0 for `status: complete` (any result) and exits non-zero for `status: error`.
+- The result contract has two orthogonal axes: `status:` carries adapter-execution state (`pending | in-progress | complete | error`); `result:` carries test outcome (`pass | fail | skip | error`). Legacy `status: fail` and `status: skipped` are **retired and rejected** by validation. Both `bats-runner.sh` and all four `remote-bats-*` wrappers write the orthogonal form. **When authoring specs**: assert `status: complete` + `result: pass` for pass cases; `status: complete` + `result: fail` for fail; `status: complete` + `result: skip` for skip; `status: error` for adapter crash (with `result:` empty). **When asserting on the automation record**: `result: pass/fail/skipped/error` (note the pipeline maps contract `result: skip` → record `result: skipped`). Single-TC execute exits 0 for `status: complete` with `result: pass` or `skip`, and exits non-zero for `result: fail`, `result: error` and `status: error` (BUG-226).
 
 **Mocks must self-classify:**
 - There is no in-core classifier to fall back on. Any mock adapter in a BATS test MUST write both `status:` and `result:` to `$GTMS_RESULT_FILE` itself. For a pass mock: `status: complete` + `result: pass`. For a fail mock: `status: complete` + `result: fail`. For a skip mock: `status: complete` + `result: skip`. For a crash mock: `status: error` with `result:` empty or omitted. Mocks that write `status: complete` without a `result:` field will be rejected by Tier 2 read-boundary validation and recovered to `status: error`.
@@ -3761,7 +3863,22 @@ framework labels; each label gets its own wiring record and result slot:
 
 ### Dashboard display
 
-`gtms status` currently shows one framework's result per test case (selected by the `defaults.execute` framework or highest cycle count). To see all frameworks, use `gtms status --json`. Full multi-framework dashboard display is planned.
+When a test case is linked to several frameworks, `gtms status` and `gtms map` summarise
+them differently, so the two can show different results for the same test case:
+
+- `gtms status` shows **one** framework's result. It picks the framework whose spec and
+  test file are both unchanged since they were linked first, then one where either has
+  changed, then one whose file is missing, and breaks ties by framework name. The label
+  names that framework, e.g. `fail [alpha]`.
+- `gtms map` shows the **worst** latest result across all the linked frameworks (fail,
+  then error, then skipped, then pass), so a passing framework never hides a sibling
+  failure. After the EXECUTE icon it names every framework that produced that result, in
+  name order, e.g. `EXECUTE ✗ [alpha, beta]`. The name is dropped for a test case linked
+  to one framework, under `--framework`, and when no linked framework has a result. It is
+  also dropped when a task that is running or has errored changes the icon away from the
+  recorded result; a recorded error keeps it.
+
+To see every framework's own result, use `gtms status --json` or `gtms map --json`.
 
 ---
 
@@ -3817,7 +3934,7 @@ These are known gaps between the documented contract and the current implementat
 | Stdout streaming requires `<gtms-file>` tags | Streaming only activates when adapter output contains `<gtms-file>` tags. Plain stdout is not captured to files. |  |
 | ~~No input sanitization on target IDs~~ | **Fixed.** All filename-construction sites validate identifier components via `internal/pathsafe.ValidateFilenameComponent`. Path separators, traversal sequences, and control characters are rejected at the package boundary. `gtms link` CLI guard gap also closed. |  |
 | Errors silently swallowed on state transitions | `task.Move()` and `result.Update()` failures discarded in some paths |  |
-| ~~`--env` flag not implemented~~ | **Fixed.** `--env` flag available on `gtms automate` and `gtms execute`. Threaded to `{environment}` (Tier 1), `GTMS_ENVIRONMENT` (Tier 2), and `{environment}` in prompt templates. |  |
+| ~~`--env` flag not implemented~~ | **Fixed.** `--env` flag available on `gtms prime`, `gtms automate` and `gtms execute`. Threaded to `{environment}` (Tier 1), `GTMS_ENVIRONMENT` (Tier 2), and `{environment}` in prompt templates. On execute it is also recorded on the committed execution record, and on prime it is written into the manual result file. |  |
 | ~~`--dry-run` flag not functional~~ | **Fixed for `delete`, `reset`, `gtms link` repoint mode, and `gtms link --refresh`.** All four honour `--dry-run` as a local flag, and the root-position form (`gtms --dry-run <cmd> ...`) works for each. The refresh preview reports, per record, whether it would be refreshed, is already current, or failed validation, and labels every line `[dry-run]`. `gtms link` write mode and `--check` still reject `--dry-run` outright; on the remaining mutating commands the flag is hidden and parses as a silent no-op. Per-command `--dry-run` elsewhere is open as future work. |  |
 | ~~Timeout kills process (SIGKILL)~~ | **Fixed.** Cancellation now kills the full process tree: Unix uses `setpgid` + `kill(-pgid, SIGKILL)`; Windows uses `taskkill /T /F /PID`. A 30-minute default timeout applies to all sync adapters when no `timeout:` is configured. |  |
 

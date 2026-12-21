@@ -31,7 +31,7 @@ func TestRepoBannerLabel(t *testing.T) {
 func TestFormatInitOutput_NoOriginSentinel(t *testing.T) {
 	root := t.TempDir()
 	out := captureStdout(t, func() {
-		formatInitOutput(root, "my-project", config.NoOriginRepo, scaffold.PresetManual, &scaffold.Result{}, false)
+		formatInitOutput(root, "my-project", config.NoOriginRepo, scaffold.PresetManual, "", "", &scaffold.Result{}, false)
 	})
 
 	assert.Contains(t, out, "Project: my-project (no origin remote configured)",
@@ -49,7 +49,7 @@ func TestFormatInitOutput_NoOriginSentinel(t *testing.T) {
 func TestFormatInitOutput_RealRepo_NoGuidance(t *testing.T) {
 	root := t.TempDir()
 	out := captureStdout(t, func() {
-		formatInitOutput(root, "my-project", "acme/widgets", scaffold.PresetManual, &scaffold.Result{}, false)
+		formatInitOutput(root, "my-project", "acme/widgets", scaffold.PresetManual, "", "", &scaffold.Result{}, false)
 	})
 
 	assert.Contains(t, out, "Project: my-project (acme/widgets)",
@@ -65,7 +65,7 @@ func TestFormatInitOutput_RealRepo_NoGuidance(t *testing.T) {
 func TestFormatDemoOutput_FreshBanner_NoOrigin(t *testing.T) {
 	root := t.TempDir()
 	out := captureStdout(t, func() {
-		formatDemoOutput(root, "demo-project", config.NoOriginRepo, true, nil, &scaffold.DemoSeedResult{}, false)
+		formatDemoOutput(root, "demo-project", config.NoOriginRepo, true, "", "", "", nil, &scaffold.DemoSeedResult{}, false)
 	})
 
 	assert.Contains(t, out, "Demo data seeded",
@@ -82,7 +82,7 @@ func TestFormatDemoOutput_FreshBanner_NoOrigin(t *testing.T) {
 func TestFormatDemoOutput_FreshBanner_RealRepo(t *testing.T) {
 	root := t.TempDir()
 	out := captureStdout(t, func() {
-		formatDemoOutput(root, "demo-project", "chosen/demo", true, nil, &scaffold.DemoSeedResult{}, false)
+		formatDemoOutput(root, "demo-project", "chosen/demo", true, "", "", "", nil, &scaffold.DemoSeedResult{}, false)
 	})
 
 	assert.Contains(t, out, "Project: demo-project (chosen/demo)")
@@ -90,12 +90,25 @@ func TestFormatDemoOutput_FreshBanner_RealRepo(t *testing.T) {
 	assert.NotContains(t, out, "no origin remote configured")
 }
 
+// CODEX-004 (REV-300): a fresh demo route always creates gtms.config, so the
+// Created: block must list it even when every demo asset already existed and
+// FilesCreated is empty (fresh-route output contract).
+func TestFormatDemoOutput_FreshConfigCreatedWhenNoFilesCreated(t *testing.T) {
+	root := t.TempDir()
+	out := captureStdout(t, func() {
+		formatDemoOutput(root, "demo-project", "org/demo", true, "", "", "",
+			nil, &scaffold.DemoSeedResult{ConfigCreatedFresh: true}, true)
+	})
+	assert.Contains(t, out, "Created:", "a fresh route must print the Created: block")
+	assert.Contains(t, out, "gtms.config", "gtms.config must be listed under Created: on a fresh route")
+}
+
 // ENH-190: the existing-config demo-merge path prints no project banner
 // (unchanged pre-ENH-190 behaviour).
 func TestFormatDemoOutput_MergePath_NoBanner(t *testing.T) {
 	root := t.TempDir()
 	out := captureStdout(t, func() {
-		formatDemoOutput(root, "", "", false, nil, &scaffold.DemoSeedResult{}, false)
+		formatDemoOutput(root, "", "", false, "", "", "", nil, &scaffold.DemoSeedResult{}, false)
 	})
 
 	assert.Contains(t, out, "Demo data seeded")

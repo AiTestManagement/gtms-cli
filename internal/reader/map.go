@@ -77,12 +77,16 @@ func mapFromSpecs(projectRoot string, testCases []testCaseFrontmatter, defaultFr
 		return nil, resultsRefusals{}, fmt.Errorf("scanning tasks: %w", err)
 	}
 
+	// ENH-170 (peer-review advisory): list gtms/execution once per command and reuse
+	// it for every test case's prime-path match.
+	primeIdx := newPrimeRecordIndex(projectRoot)
+
 	// Group test cases by requirement.
 	groups := make(map[string]*RequirementGroup)
 	unlinked := []MapEntry{}
 
 	for _, tc := range testCases {
-		entry := buildMapEntry(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], tasks, defaultFramework, strictFramework)
+		entry := buildMapEntry(projectRoot, tc, wiringByTC[tc.ID], overlay, manuals[tc.ID], tasks, defaultFramework, strictFramework, primeIdx)
 
 		if tc.Requirement == "" {
 			unlinked = append(unlinked, entry)
@@ -194,19 +198,30 @@ func MapTargetDiagnosticsWithSnapshot(snap *testcase.Snapshot, projectRoot, tcID
 		return nil, errors.New(renderDisplayFieldError(r.OwnerLogicalRel, badField)), IdentityDiagnostics{}, nil
 	}
 
-	// The target is proven. Build the whole-tree proven map and the tree-wide
-	// diagnostics, then narrow the Ambiguous arm to the printed group.
+	// The target is proven. Resolve the whole-tree proven specs for the tree-wide
+	// diagnostics, but build map entries only for the target's printed group.
 	testCases, treeDiags, rerr := resolveScopedSpecs(snap, projectRoot, nil)
 	if rerr != nil {
 		return nil, nil, IdentityDiagnostics{}, rerr
 	}
+	targetReq := targetTC.Requirement
+	// BUG-253 CODEX-001: map <tc-id> prints only the target's requirement group (or,
+	// for an unlinked target, the unlinked set). Build entries for that group alone, so
+	// the lazy prime-path index never opens execution records of test cases in other
+	// groups (AC2). The group is defined by the requirement field, exactly as
+	// mapFromSpecs groups and the CLI narrows (writeMapSingleTC), so the printed output
+	// is unchanged (AC5). Tree-wide identity diagnostics (treeDiags) stay whole-tree.
+	groupSpecs := make([]testCaseFrontmatter, 0, len(testCases))
+	for _, tc := range testCases {
+		if tc.Requirement == targetReq {
+			groupSpecs = append(groupSpecs, tc)
+		}
+	}
 	var mapRefusals resultsRefusals
-	report, mapRefusals, rerr = mapFromSpecs(projectRoot, testCases, defaultFramework, strictFramework)
+	report, mapRefusals, rerr = mapFromSpecs(projectRoot, groupSpecs, defaultFramework, strictFramework)
 	if rerr != nil {
 		return nil, nil, IdentityDiagnostics{}, rerr
 	}
-
-	targetReq := targetTC.Requirement
 	scoped := IdentityDiagnostics{
 		// Unprovable and display-field failures are checked tree-wide: their group
 		// membership cannot be ruled out (ADR-024 5b; tc-a99b5902).
@@ -293,8 +308,9 @@ func buildMapEntry(
 	tasks []taskFrontmatter,
 	defaultFramework string,
 	strictFramework bool,
+	primeIdx *primeRecordIndex,
 ) MapEntry {
-	pe := buildPipelineEntry(projectRoot, tc, wiringRecs, overlay, manual, defaultFramework, strictFramework)
+	pe := buildPipelineEntry(projectRoot, tc, wiringRecs, overlay, manual, defaultFramework, strictFramework, false, primeIdx)
 
 	// Worst-of-frameworks compact override: pin the Phase 3D rule that
 	// "Human output may stay compact, but it must not report the TC as
@@ -316,6 +332,12 @@ func buildMapEntry(
 	//
 	// Applied on PipelineEntry before applyTaskStatus (see function-level
 	// comment for the ordering rationale).
+	// BUG-235: the framework tag names the frameworks that produced the worst recorded
+	// result the icon shows. Captured here (pre-task, from the same worst-of calculation
+	// that drives the icon) and committed below only if the task state did not change the
+	// icon away from that recorded result (Decision 4).
+	var tagCandidate []string
+	var tagRecordedExec, tagRecordedResult string
 	if pe.Wired {
 		// Worst-of considers only WIRED frameworks (real wiring units). The
 		// synthesized result-file `manual` entry (Wired==false, BUG-127) must NOT
@@ -327,6 +349,9 @@ func buildMapEntry(
 				relevant = append(relevant, fe)
 			}
 		}
+		// wiredCount is the number of linked (wired) frameworks BEFORE any strict
+		// filter -- the "two or more frameworks" test for the tag (Decision 4).
+		wiredCount := len(relevant)
 		if strictFramework && defaultFramework != "" {
 			relevant = frameworksWithName(relevant, defaultFramework)
 		}
@@ -335,20 +360,60 @@ func buildMapEntry(
 			pe.LastResult = worstResult
 			pe.ExecuteStatus = worstExec
 		}
+		// Tag eligibility: two or more linked frameworks, no explicit --framework filter,
+		// and a recorded result behind the icon (not "—"). The names come from the
+		// worst-of calculation, never from SelectedFramework.
+		if !strictFramework && wiredCount >= 2 && pe.LastResult != "none" {
+			tagCandidate = frameworksProducingOutcome(relevant, pe.LastResult)
+			tagRecordedExec = pe.ExecuteStatus
+			tagRecordedResult = pe.LastResult
+		}
 	}
 
 	applyTaskStatus(&pe, tasks)
+
+	// BUG-235: keep the tag only if the task state did not change the displayed icon
+	// away from the worst recorded result (Decision 4). The map icon renders from
+	// MapExecuteStatus / MapLastResult (the unfiltered, task-applied short fields set by
+	// applyTaskStatus), so the comparison is against those, not the filtered carriers.
+	// A pending task silenced by a terminal result leaves MapExecuteStatus unchanged and
+	// keeps the tag; an in-progress or overriding-error task changes it and drops the tag.
+	// A recorded error (an ordinary run whose adapter reported error) is not a task change,
+	// so it keeps its tag even when a task file sits in gtms/tasks/error.
+	var frameworkTag []string
+	if len(tagCandidate) > 0 &&
+		pe.MapExecuteStatus == tagRecordedExec && pe.MapLastResult == tagRecordedResult {
+		frameworkTag = tagCandidate
+	}
+
+	// ENH-240 / AC10b: the run label is a STATUS-only read view. `gtms map` (JSON and
+	// screen) must be byte-identical with or without run names on the results, so the
+	// framework entries the map carries have their Run stripped. MapEntry reuses
+	// FrameworkEntry (the status struct), and FrameworkEntry.Run is json:"run,omitempty";
+	// without this, map JSON would leak `run` where Owner Decision 7 says it never
+	// appears. (`gtms gaps` carries no FrameworkEntry, so it never leaked.)
+	mapFrameworks := make([]FrameworkEntry, len(pe.Frameworks))
+	copy(mapFrameworks, pe.Frameworks)
+	for i := range mapFrameworks {
+		mapFrameworks[i].Run = ""
+	}
 
 	entry := MapEntry{
 		TestCaseID:            pe.TestCaseID,
 		Slug:                  pe.Slug,
 		Title:                 pe.Title,
-		CreateStatus:          pe.CreateStatus,
-		AutomateStatus:        pe.AutomateStatus,
-		ExecuteStatus:         pe.ExecuteStatus,
-		LastResult:            pe.LastResult,
+		CreateStatus: pe.CreateStatus,
+		// ENH-275 (CODEX-002/PEER-001): the map SHORT fields are the UNFILTERED task-applied
+		// values, so gtms map --json and the map summary keep each test case's last_result /
+		// execute_status / automate_status as today under every filter (Decision 11). The map
+		// SCREEN dashes a filtered-out row through FilteredOut, so it does not read these as a
+		// result.
+		AutomateStatus:        pe.MapAutomateStatus,
+		ExecuteStatus:         pe.MapExecuteStatus,
+		LastResult:            pe.MapLastResult,
 		Stale:                 pe.Stale,
 		ManualCoverage:        pe.ManualCoverage,
+		ManualStateMark:       pe.ManualStateMark, // ENH-253: map row not-recorded marker
 		AvailableFrameworks:   pe.AvailableFrameworks,
 		DriftDetected:         pe.DriftDetected,
 		DriftDetectedAt:       pe.DriftDetectedAt,
@@ -356,7 +421,24 @@ func buildMapEntry(
 		Wired:                 pe.Wired,
 		ManualReady:           pe.ManualReady,
 		SelectedFramework:     pe.SelectedFramework,
-		Frameworks:            pe.Frameworks,
+		Frameworks:            mapFrameworks,
+		// ENH-170: the row's kind, so the AUTOMATE stage reads "agent" for an agent's
+		// result. automate_status stays "manual" in --json (AC13); run_kind rides the
+		// framework entries inside Frameworks[].
+		RunKind: pe.RunKind,
+		// ENH-275: the --framework filter does not select this row -> the map SCREEN shows a
+		// dash. last_result / execute_status / automate_status above stay UNFILTERED so map
+		// --json keeps them (Decision 11).
+		FilteredOut: pe.FilteredOut,
+		// BUG-245: the missing-file mark carriers, so the map EXECUTE cell carries the same
+		// "[missing file]" mark as the status LAST RESULT cell (json:"-", so map --json is
+		// unchanged).
+		MissingFiles:     pe.MissingFiles,
+		NameMissingFiles: pe.NameMissingFiles,
+		// BUG-235: the frameworks that produced the icon's worst recorded result, in name
+		// order. Empty unless the row is linked to 2+ frameworks, no --framework filter is
+		// in force, and the task state did not change the icon (computed above).
+		FrameworkTag: frameworkTag,
 	}
 
 	// Default to "none" for the CLI label vocabulary when nothing was
@@ -426,6 +508,23 @@ func outcomePriority(result string) int {
 	}
 }
 
+// frameworkOutcome returns the (compact LastResult, legacy ExecuteStatus) a single
+// framework entry contributes to the worst-of calculation. An empty result means the
+// framework has no terminal result and contributes nothing. An adapter failure
+// (status:error with no result) contributes "error". This is the single source of
+// truth for a framework's outcome, shared by worstFrameworkOutcome (which picks the
+// worst) and frameworksProducingOutcome (which names the frameworks that produced it),
+// so the BUG-235 tag can never disagree with the icon.
+func frameworkOutcome(fe FrameworkEntry) (string, string) {
+	if fe.LastStatusHere == "error" {
+		return "error", "error"
+	}
+	if fe.LastResultHere == "" {
+		return "", ""
+	}
+	return fe.LastResultHere, legacyExecuteStatusForResult(fe.LastResultHere)
+}
+
 // worstFrameworkOutcome walks Frameworks[] and returns the worst
 // (LastResult, ExecuteStatus) pair seen across the per-framework overlay
 // hits. Frameworks without a terminal overlay contribute nothing.
@@ -433,25 +532,34 @@ func worstFrameworkOutcome(frameworks []FrameworkEntry) (string, string) {
 	worstResult := "none"
 	worstExec := "none"
 	for _, fe := range frameworks {
-		// Adapter failure: status:error with no result.
-		if fe.LastStatusHere == "error" {
-			candidate := "error"
-			if outcomePriority(candidate) > outcomePriority(worstResult) {
-				worstResult = candidate
-				worstExec = "error"
-			}
+		candidate, candExec := frameworkOutcome(fe)
+		if candidate == "" {
 			continue
 		}
-		if fe.LastResultHere == "" {
-			continue
-		}
-		candidate := fe.LastResultHere
 		if outcomePriority(candidate) > outcomePriority(worstResult) {
 			worstResult = candidate
-			worstExec = legacyExecuteStatusForResult(candidate)
+			worstExec = candExec
 		}
 	}
 	return worstResult, worstExec
+}
+
+// frameworksProducingOutcome returns, in framework-name order, the names of the
+// frameworks whose own outcome equals `outcome` (BUG-235). It uses the same
+// per-framework derivation as worstFrameworkOutcome (frameworkOutcome), so the tag
+// always names exactly the frameworks that drove the icon. A framework with no result
+// is never named (AC4). An imported result is named by its framework alone, because the
+// entry's Framework is the real framework name -- the "imported" label lives only in the
+// status LAST RESULT column, not here (AC9).
+func frameworksProducingOutcome(frameworks []FrameworkEntry, outcome string) []string {
+	var names []string
+	for _, fe := range frameworks {
+		if r, _ := frameworkOutcome(fe); r != "" && r == outcome {
+			names = append(names, fe.Framework)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // frameworksWithName returns the subset of Frameworks[] whose framework

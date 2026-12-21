@@ -198,7 +198,10 @@ func TestBUG213_REV255_LinkedSkillsDirectoryRecordedRefused(t *testing.T) {
 		refusedRel string
 	}{
 		{name: "catalog directory", linkRel: "gtms/skills", targetRel: "../../outside", refusedRel: "gtms/skills"},
-		{name: "nested skill directory", linkRel: "gtms/skills/gtms-tests-prime", targetRel: "../../../outside", refusedRel: "gtms/skills/gtms-tests-prime"},
+		// ENH-272: gtms-tests-prime moved to the common-asset catalogue, so the walker no
+		// longer writes its SKILL.md. Use a skill the walker still owns so a refused file is
+		// still recorded (the FilesRefused assertion below), keeping the regression intent.
+		{name: "nested skill directory", linkRel: "gtms/skills/gtms-tests-automate", targetRel: "../../../outside", refusedRel: "gtms/skills/gtms-tests-automate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
@@ -374,7 +377,7 @@ func TestBUG213_GuidancePairWithheldOnHardLinkedBackup(t *testing.T) {
 
 	_, err := Init(Options{ProjectRoot: project, Name: "g", Repo: "org/g", Preset: PresetManual})
 	require.NoError(t, err)
-	_, err = DemoSeed(project, false)
+	_, err = DemoSeed(project, DemoOptions{})
 	require.NoError(t, err)
 
 	guidancePath := filepath.Join(project, ".gtms", "guidance.yaml")

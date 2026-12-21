@@ -112,6 +112,22 @@ var effectGuardAllowlist = map[string]string{
 	"cli.folderNotFoundMessage: maps parameter prefix to a cases-tree path":              "user-facing error text (the dry-run marker prefix)",
 	"cli.whatHappenedBulkAutomate: maps parameter folder to a cases-tree path":           "user-facing summary text: \"N automations created in gtms/test/cases/<folder>/\"",
 	"cli.whatHappenedBulkExecute: maps parameter folder to a cases-tree path":            "user-facing summary text: \"N passed ... in gtms/test/cases/<folder>/\"",
+	// ENH-241: a module-wide taint OVER-APPROXIMATION, not a real cases-tree
+	// touch. resolveSingleExecuteRun reconciles a RUN label: runFlag is a run
+	// name, and the function reads the manual result file (manualResultFilePath ->
+	// gtms/manual/records), never the cases tree, and returns the effective run
+	// name. The finding only started firing when the new internal/junitxml package
+	// was added (its JUnit-model converters read commonly-named fields such as
+	// .Name/.Value/.Message while building result structs), which tips the guard's
+	// heuristic fixpoint. A reviewer can confirm resolveSingleExecuteRun resolves
+	// no test-case identity and opens no cases path.
+	"cli.resolveSingleExecuteRun: maps parameter runFlag to a cases-tree path": "over-approximation: resolveSingleExecuteRun reconciles a RUN label (runFlag is a run name; it reads gtms/manual/records via manualResultFilePath, never the cases tree) and returns the effective run name -- it resolves no test-case identity. Surfaced by the internal/junitxml heuristic fixpoint interaction (ENH-241).",
+	// ENH-249: the environment sibling of resolveSingleExecuteRun, flagged by the same
+	// over-approximation. resolveSingleExecuteEnv reconciles an ENVIRONMENT label: envFlag
+	// is an environment name, and the function reads the manual result file
+	// (manualResultFilePath -> gtms/manual/records via envlabel.ClassifyFileEnv), never the
+	// cases tree, and returns the effective environment -- it resolves no test-case identity.
+	"cli.resolveSingleExecuteEnv: maps parameter envFlag to a cases-tree path": "over-approximation: resolveSingleExecuteEnv reconciles an ENVIRONMENT label (envFlag is an environment name; it reads gtms/manual/records via manualResultFilePath/envlabel.ClassifyFileEnv, never the cases tree) and returns the effective environment -- it resolves no test-case identity. Same shape as resolveSingleExecuteRun (ENH-249).",
 	// BUG-207: layout-aware demo bridge guide. The helper rewrites the demo
 	// "Cleaning Up Demo Data" rm -rf commands (documentation text) to the active
 	// parent; it resolves no test-case identity and opens no tree.

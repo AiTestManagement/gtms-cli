@@ -10,7 +10,7 @@ import (
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pipeline"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
-	"gopkg.in/yaml.v3"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // ManualResultFile represents the user-authored manual result file parsed Go-side.
@@ -36,21 +36,28 @@ var validManualResults = map[string]bool{
 var testcaseHashPattern = regexp.MustCompile(`^[a-f0-9]{16}$`)
 
 // parseManualResultFile reads and parses a user-authored manual result file.
-// Returns a clean error message on malformed YAML that includes the file path.
-func parseManualResultFile(path string) (*ManualResultFile, error) {
+// Returns a clean error message on malformed YAML that includes the file path,
+// and the raw bytes it read so the caller can keep them as the ENH-265 copy
+// (the file exactly as GTMS read it, before the adapter runs -- Decision 4).
+func parseManualResultFile(path string) (*ManualResultFile, []byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("could not read manual result file %s: %w", path, err)
+		return nil, nil, fmt.Errorf("could not read manual result file %s: %w", path, err)
 	}
 
 	// Strip the inline schema directive line if present (it's a YAML comment,
-	// but some parsers might trip on it — though yaml.v3 handles comments fine).
+	// but some parsers might trip on it -- though yaml.v3 handles comments fine).
+	// BUG-270 Decision 2: the typed decode goes through the one guarded package, so a
+	// merge key beside a list/map key (which makes yaml.v3 PANIC) becomes an ordinary
+	// error with a plain reason (tc-bf83ce72 / AC1a: the file is then handled as broken
+	// YAML -- the execute is recorded as an error, no kept copy, and the plain views carry
+	// on -- with no crash and no panic text).
 	var mrf ManualResultFile
-	if err := yaml.Unmarshal(data, &mrf); err != nil {
-		return nil, fmt.Errorf("could not parse %s: %v", path, err)
+	if err := yamldecode.Unmarshal(data, &mrf); err != nil {
+		return nil, data, fmt.Errorf("could not parse %s: %v", path, err)
 	}
 
-	return &mrf, nil
+	return &mrf, data, nil
 }
 
 // validateManualResultFile validates the four contract fields of a manual result file.
@@ -85,6 +92,27 @@ func validateManualResultFile(mrf *ManualResultFile, expectedTC, expectedFramewo
 	}
 
 	return nil
+}
+
+// EligibleForShapeCheck reports whether the manual result file at path is a
+// candidate for the BUG-263 shape refusal: it exists, parses as YAML, and passes
+// the four existing contract checks (test_case_id, test_case_hash, framework,
+// result) for target/framework. It returns the raw bytes and true when eligible.
+//
+// Decision 8: the new refusal is made ONLY for a file that passes everything
+// checked today. A missing, unparseable or contract-invalid file is NOT eligible
+// -- those faults keep their existing handling (a not-found error, "could not
+// parse", "invalid result value", recorded as an error), so this returns false
+// and the caller leaves the file to that path.
+func EligibleForShapeCheck(path, target, framework string) (data []byte, eligible bool) {
+	mrf, raw, err := parseManualResultFile(path)
+	if err != nil {
+		return raw, false
+	}
+	if validateManualResultFile(mrf, target, framework) != nil {
+		return raw, false
+	}
+	return raw, true
 }
 
 // populateManualExecuteFields populates the AdapterContext fields needed by
@@ -128,7 +156,7 @@ func populateManualExecuteFields(ctx *AdapterContext, projectRoot, target string
 	artefactPath := relResultFile
 
 	// 3. Parse the result file Go-side
-	mrf, parseErr := parseManualResultFile(absResultFile)
+	mrf, rawBytes, parseErr := parseManualResultFile(absResultFile)
 	if parseErr != nil {
 		ctx.ManualExecuteError = parseErr
 		return
@@ -153,6 +181,11 @@ func populateManualExecuteFields(ctx *AdapterContext, projectRoot, target string
 
 	// 6. Populate context fields (env-var carriers for the Tier 2 script).
 	ctx.ResultTemplate = absResultFile
+	// ENH-265 Decision 4: keep the bytes GTMS just read and validated as the copy
+	// to save beside the execution record. This is AFTER any reassign-run edit to
+	// the run: line (which happens before the invoke) and BEFORE the adapter runs,
+	// so the copy carries the owned run and none of the adapter's later edits.
+	ctx.ManualResultBytes = rawBytes
 	ctx.TestCaseHash = currentHash
 	ctx.ResultValue = mrf.Result
 	ctx.ResultTestCase = mrf.TestCase

@@ -70,7 +70,7 @@ func TestRunMap_WriteError_StillEmitsIdentityDiagnostics(t *testing.T) {
 func TestRunStatusOverview_WriteError_StillEmitsIdentityDiagnostics(t *testing.T) {
 	root := seedAmbiguousReadProject(t)
 	assertWriteErrorKeepsDiagnostics(t, func() error {
-		return runStatusOverview(failingMapWriter{}, root, nil, true, "", false, false, "", nil)
+		return runStatusOverview(failingMapWriter{}, root, nil, true, "", false, false, "", nil, false)
 	})
 }
 

@@ -21,7 +21,7 @@ func shouldSkipExecuteOnDisk(projectRoot, tcID string, resolved *adapter.Resolve
 	scan := result.OpenScan(projectRoot)
 	cand := buildExecutePassCandidates(scan)
 	scan.Close()
-	return shouldSkipExecute(projectRoot, tcID, resolved, framework, cand[tcID])
+	return shouldSkipExecute(projectRoot, tcID, resolved, framework, "", cand[tcID])
 }
 
 // CON-023 / ENH-145 / ENH-146:

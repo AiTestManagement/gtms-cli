@@ -577,12 +577,21 @@ func BuiltinPrime(ctx *AdapterContext) (*InvocationResult, error) {
 //   - ctx.TestCaseHash: current hash of the TC file
 //   - ctx.ResultTestCaseHash: hash from the result file (at prime time)
 //   - ctx.ResultTemplate: path to the filled result file
-func BuiltinExecute(ctx *AdapterContext) (*InvocationResult, error) {
+func BuiltinExecute(ctx *AdapterContext, adapterName string) (*InvocationResult, error) {
 	if ctx.ResultValue == "" {
 		return nil, fmt.Errorf("result value not set")
 	}
 	if ctx.ResultTemplate == "" {
 		return nil, fmt.Errorf("result template path not set")
+	}
+
+	// ENH-274 Decision 7 / AC10: the two built-in execute adapters share this code but must
+	// not store the same message. agent-execute records an agent's result, so it says "Agent";
+	// manual-execute keeps "Manual". The verb is the only difference (AC11). This becomes the
+	// result contract summary and the execution record's message.
+	verb := "Manual"
+	if adapterName == "agent-execute" {
+		verb = "Agent"
 	}
 
 	// Drift detection: compare current hash with prime-time hash
@@ -615,7 +624,7 @@ func BuiltinExecute(ctx *AdapterContext) (*InvocationResult, error) {
 		}
 
 		// Surface drift as stderr warning
-		summary := fmt.Sprintf("Manual execute recorded: %s -> %s", ctx.TestCase, ctx.ResultValue)
+		summary := fmt.Sprintf("%s execute recorded: %s -> %s", verb, ctx.TestCase, ctx.ResultValue)
 		return &InvocationResult{
 			ExitCode:         0,
 			Stdout:           summary,
@@ -625,7 +634,7 @@ func BuiltinExecute(ctx *AdapterContext) (*InvocationResult, error) {
 		}, nil
 	}
 
-	summary := fmt.Sprintf("Manual execute recorded: %s -> %s", ctx.TestCase, ctx.ResultValue)
+	summary := fmt.Sprintf("%s execute recorded: %s -> %s", verb, ctx.TestCase, ctx.ResultValue)
 	return &InvocationResult{
 		ExitCode:         0,
 		Stdout:           summary,

@@ -77,7 +77,7 @@ func TestClassifyTriage_WritesCompleteRecord(t *testing.T) {
 	writeTriageSpec(t, root, "tc-11111111")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-11111111", Framework: "bats", Result: "fail"})
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "creds expired", "JIRA-789", "bats", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "creds expired", "JIRA-789", "bats", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, triage.StatusActive, rec.Status)
 	assert.Equal(t, "environment", rec.Value)
@@ -104,7 +104,7 @@ func TestClassifyTriage_RawSkipVocabulary(t *testing.T) {
 	writeTriageSpec(t, root, "tc-33333333")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-33333333", Framework: "bats", Result: "skip"})
 
-	rec, err := ClassifyTriage(root, "tc-33333333", "intermittent", "", "", "bats", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-33333333", "intermittent", "", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "skip", rec.Snapshot.Result, "snapshot must store the raw contract vocabulary")
 
@@ -118,7 +118,7 @@ func TestClassifyTriage_UnconfiguredValueRefused(t *testing.T) {
 	writeTriageSpec(t, root, "tc-11111111")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-11111111", Framework: "bats", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-11111111", "not-a-value", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "not-a-value", "", "", "bats", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not-a-value")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "bats"))
@@ -129,7 +129,7 @@ func TestClassifyTriage_NoWiringRefused(t *testing.T) {
 	writeFile(t, root, "gtms.config", "project:\n  name: x\n  repo: x\n")
 	writeTriageSpec(t, root, "tc-11111111")
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no wiring record found")
 }
@@ -141,7 +141,7 @@ func TestClassifyTriage_AmbiguousFrameworkRefused(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "bats", Result: "fail"})
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "playwright", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bats")
 	assert.Contains(t, err.Error(), "playwright")
@@ -154,7 +154,7 @@ func TestClassifyTriage_MissingSpecRefused(t *testing.T) {
 	// wiring + handoff but NO spec.
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-88888888", Framework: "bats", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-88888888", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-88888888", "environment", "", "", "bats", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "specification")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-88888888", "bats"))
@@ -166,7 +166,7 @@ func TestClassifyTriage_NoResultRefused(t *testing.T) {
 	writeTriageSpec(t, root, "tc-99999999")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-99999999", Framework: "bats"}) // wiring only, no result
 
-	_, err := ClassifyTriage(root, "tc-99999999", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-99999999", "environment", "", "", "bats", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no execution result")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-99999999", "bats"))
@@ -183,7 +183,7 @@ func TestClassifyTriage_NoSideEffects(t *testing.T) {
 	specBefore, _ := os.ReadFile(specPath)
 	wiringBefore, _ := os.ReadFile(wiringPath)
 
-	_, err := ClassifyTriage(root, "tc-11111111", "automation-wrong", "sel changed", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "automation-wrong", "sel changed", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 
 	specAfter, _ := os.ReadFile(specPath)
@@ -205,12 +205,12 @@ func TestClassifyTriage_ReclassifyReactivates(t *testing.T) {
 	writeTriageSpec(t, root, "tc-11111111")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-11111111", Framework: "bats", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "creds", "JIRA-1", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "creds", "JIRA-1", "bats", "", triageTestValues())
 	require.NoError(t, err)
-	_, _, err = ResolveTriage(root, "tc-11111111", "bats")
+	_, _, err = ResolveTriage(root, "tc-11111111", "bats", TriageSelect{})
 	require.NoError(t, err)
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "intermittent", "", "", "bats", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "intermittent", "", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, triage.StatusActive, rec.Status)
 	assert.Empty(t, rec.ResolvedAt)
@@ -227,10 +227,12 @@ func TestClassifyTriage_BlocksOverwriteOnBadVersion(t *testing.T) {
 
 	path := triageRecordPath(root, "tc-66666666", "bats")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
-	badContent := "version: 2\ntest_case_id: tc-66666666\nframework: bats\nstatus: active\nvalue: environment\nsnapshot:\n  task: t\n  result: fail\n"
+	// ENH-257: versions 1 and 2 are now READ, so an unreadable-version fixture must
+	// use an out-of-range version to exercise the version-block path.
+	badContent := "version: 99\ntest_case_id: tc-66666666\nframework: bats\nstatus: active\nvalue: environment\nsnapshot:\n  task: t\n  result: fail\n"
 	require.NoError(t, os.WriteFile(path, []byte(badContent), 0644))
 
-	_, err := ClassifyTriage(root, "tc-66666666", "intermittent", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-66666666", "intermittent", "", "", "bats", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "version")
 	after, _ := os.ReadFile(path)
@@ -243,10 +245,10 @@ func TestResolveTriage_Idempotent(t *testing.T) {
 	writeTriageSpec(t, root, "tc-55555555")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-55555555", Framework: "bats", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-55555555", "environment", "creds", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-55555555", "environment", "creds", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 
-	rec, already, err := ResolveTriage(root, "tc-55555555", "bats")
+	rec, already, err := ResolveTriage(root, "tc-55555555", "bats", TriageSelect{})
 	require.NoError(t, err)
 	assert.False(t, already)
 	assert.Equal(t, triage.StatusResolved, rec.Status)
@@ -255,7 +257,7 @@ func TestResolveTriage_Idempotent(t *testing.T) {
 	path := triageRecordPath(root, "tc-55555555", "bats")
 	digest1, _ := os.ReadFile(path)
 
-	rec2, already2, err := ResolveTriage(root, "tc-55555555", "bats")
+	rec2, already2, err := ResolveTriage(root, "tc-55555555", "bats", TriageSelect{})
 	require.NoError(t, err)
 	assert.True(t, already2)
 	assert.Equal(t, rec.ResolvedAt, rec2.ResolvedAt)
@@ -273,23 +275,23 @@ func TestResolveTriage_FrameworkSelection(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "playwright", Result: "fail"})
 
 	// Sole record -> resolves without --framework.
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
-	_, _, err = ResolveTriage(root, "tc-11111111", "")
+	_, _, err = ResolveTriage(root, "tc-11111111", "", TriageSelect{})
 	require.NoError(t, err)
 
 	// Two records -> ambiguity without --framework.
-	_, err = ClassifyTriage(root, "tc-22222222", "environment", "", "", "bats", triageTestValues())
+	_, err = ClassifyTriage(root, "tc-22222222", "environment", "", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
-	_, err = ClassifyTriage(root, "tc-22222222", "environment", "", "", "playwright", triageTestValues())
+	_, err = ClassifyTriage(root, "tc-22222222", "environment", "", "", "playwright", "", triageTestValues())
 	require.NoError(t, err)
-	_, _, err = ResolveTriage(root, "tc-22222222", "")
+	_, _, err = ResolveTriage(root, "tc-22222222", "", TriageSelect{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bats")
 	assert.Contains(t, err.Error(), "playwright")
 
 	// No record -> clear error about the missing record, not upstream evidence.
-	_, _, err = ResolveTriage(root, "tc-99999999", "")
+	_, _, err = ResolveTriage(root, "tc-99999999", "", TriageSelect{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no triage record")
 }
@@ -300,7 +302,7 @@ func TestResolveTriage_IndependentOfEvidence(t *testing.T) {
 	writeTriageSpec(t, root, "tc-55555555")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-55555555", Framework: "bats", Result: "fail"})
 
-	_, err := ClassifyTriage(root, "tc-55555555", "environment", "creds", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-55555555", "environment", "creds", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 
 	// Remove all upstream evidence.
@@ -308,7 +310,7 @@ func TestResolveTriage_IndependentOfEvidence(t *testing.T) {
 	require.NoError(t, os.RemoveAll(filepath.Join(root, "gtms", "automation", "wiring")))
 	require.NoError(t, os.RemoveAll(filepath.Join(root, "gtms", "test", "cases")))
 
-	rec, already, err := ResolveTriage(root, "tc-55555555", "bats")
+	rec, already, err := ResolveTriage(root, "tc-55555555", "bats", TriageSelect{})
 	require.NoError(t, err, "resolve must succeed from the stored record alone")
 	assert.False(t, already)
 	assert.Equal(t, triage.StatusResolved, rec.Status)
@@ -322,7 +324,7 @@ func TestTriageRecordFilenameShape(t *testing.T) {
 	writeFile(t, root, "gtms.config", "project:\n  name: x\n  repo: x\n")
 	writeTriageSpec(t, root, "tc-11111111")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-11111111", Framework: "bats", Result: "fail"})
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 	entries, _ := os.ReadDir(filepath.Join(root, "gtms", "triage"))
 	require.Len(t, entries, 1)

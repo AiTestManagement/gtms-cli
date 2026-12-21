@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
-	"gopkg.in/yaml.v3"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // ScanEntry is one safe, parseable handoff found by the scanner.
@@ -263,7 +263,7 @@ func HandoffRelFor(base string) string {
 func parseContractBytes(data []byte) (*ResultContract, error) {
 	sanitized := sanitizeResultYAML(data)
 	var rc ResultContract
-	if err := yaml.Unmarshal(sanitized, &rc); err != nil {
+	if err := yamldecode.Unmarshal(sanitized, &rc); err != nil {
 		return nil, err
 	}
 	return &rc, nil

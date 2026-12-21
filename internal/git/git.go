@@ -13,9 +13,12 @@ import (
 // ErrNotInstalled is returned when git is not found on PATH.
 var ErrNotInstalled = fmt.Errorf("Git is not installed or not on PATH. GTMS requires git.")
 
-// run executes a git command in the given directory and returns
-// the trimmed stdout. If dir is empty, the current directory is used.
-func run(ctx context.Context, dir string, args ...string) (string, error) {
+// runRaw executes a git command in the given directory and returns the raw,
+// untrimmed stdout bytes. If dir is empty, the current directory is used.
+// Callers that must not lose leading or trailing bytes -- notably `-z`
+// (NUL-separated) output, where the first entry begins with a status column
+// that may be a space -- use this instead of run (BUG-262).
+func runRaw(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -24,12 +27,22 @@ func run(ctx context.Context, dir string, args ...string) (string, error) {
 	if err != nil {
 		// Check if git itself is missing
 		if execErr, ok := err.(*exec.Error); ok && execErr.Err == exec.ErrNotFound {
-			return "", ErrNotInstalled
+			return nil, ErrNotInstalled
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
+			return nil, fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
 		}
-		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return out, nil
+}
+
+// run executes a git command in the given directory and returns
+// the trimmed stdout. If dir is empty, the current directory is used.
+func run(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := runRaw(ctx, dir, args...)
+	if err != nil {
+		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -57,6 +70,26 @@ func ProjectRoot(ctx context.Context, dir string) (string, error) {
 	return filepath.Clean(root), nil
 }
 
+// ShowPrefix returns the path from the repository top down to dir, with a
+// trailing slash and forward-slash separators, or "" when dir is the
+// repository top. This is exactly the offset git prepends to the paths it
+// reports from `git status`, computed by git itself -- so it is immune to the
+// short-path (8.3) and letter-case mismatches that trip filepath.Rel on
+// Windows. Used to rebase the GTMS folders onto a project that sits in a
+// subfolder of the repository (BUG-262).
+func ShowPrefix(ctx context.Context, dir string) (string, error) {
+	out, err := runRaw(ctx, dir, "rev-parse", "--show-prefix")
+	if err != nil {
+		return "", fmt.Errorf("could not determine path within repository: %w", err)
+	}
+	// Strip only git's trailing line terminator. A leading space or tab in a
+	// subfolder name is part of the path and must be preserved -- run()'s
+	// TrimSpace would drop it and the rebased GTMS folders would then never
+	// match git's status paths, recreating BUG-262 for that project location
+	// (BUG-262 CLAUDE-001 / CODEX-002).
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
 // CurrentBranch returns the name of the currently checked-out branch.
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	branch, err := run(ctx, dir, "symbolic-ref", "--short", "HEAD")
@@ -78,18 +111,50 @@ func HeadCommit(ctx context.Context, dir string) (string, error) {
 	return sha, nil
 }
 
-// IsDirty reports whether the working tree has uncommitted changes
-// (modified, added, deleted, or untracked files) at the moment the call
-// runs. CON-023 / ENH-146: stamped on the result contract before the
-// result file is written so the result write itself cannot make the
-// workspace look dirty. Returns an error if git status fails; callers
-// stamp the contract field only on success (nil pointer = unavailable).
-func IsDirty(ctx context.Context, dir string) (bool, error) {
-	out, err := run(ctx, dir, "status", "--porcelain")
+// StatusPaths returns the repository-relative paths of every uncommitted
+// change in the working tree -- modified, staged, deleted, conflicted, or
+// untracked -- as reported by `git status --porcelain -z --untracked-files=all`.
+// Both sides of a rename or copy are included. Paths use forward slashes and
+// are relative to the repository top level, not to dir (git reports from the
+// top even when run in a subdirectory).
+//
+// BUG-262: the flags matter. `--untracked-files=all` lists each untracked file
+// individually instead of folding a new folder into one line, and shows
+// untracked files even when the user's git has status.showUntrackedFiles set
+// to no -- so the result does not depend on that setting. `-z` means paths are
+// emitted as literal, unquoted bytes, so a path containing a space or a
+// character like `[` is matched by plain prefix comparison, never glob. Ignored
+// files that were never added are not listed; a tracked file that is also named
+// in .gitignore is listed when it changes.
+//
+// Returns an error if git status fails; callers that stamp a result field do so
+// only on success (nil pointer = unavailable).
+func StatusPaths(ctx context.Context, dir string) ([]string, error) {
+	out, err := runRaw(ctx, dir, "status", "--porcelain", "-z", "--untracked-files=all")
 	if err != nil {
-		return false, fmt.Errorf("could not read working-tree status: %w", err)
+		return nil, fmt.Errorf("could not read working-tree status: %w", err)
 	}
-	return out != "", nil
+	// With -z, entries are NUL-terminated. Each entry is "XY<space>path"; a
+	// rename or copy entry (X or Y is R or C) is followed by a second
+	// NUL-terminated token carrying the original path.
+	tokens := strings.Split(string(out), "\x00")
+	var paths []string
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(tok) < 4 {
+			// The trailing empty token, or anything too short to be "XY p".
+			continue
+		}
+		xy := tok[:2]
+		paths = append(paths, tok[3:])
+		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
+			i++
+			if i < len(tokens) && tokens[i] != "" {
+				paths = append(paths, tokens[i])
+			}
+		}
+	}
+	return paths, nil
 }
 
 // FileExists returns true if the given path is tracked by git.

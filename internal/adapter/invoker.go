@@ -11,12 +11,16 @@ import (
 	"time"
 
 	"github.com/aitestmanagement/gtms-cli/internal/config"
+	"github.com/aitestmanagement/gtms-cli/internal/envlabel"
+	"github.com/aitestmanagement/gtms-cli/internal/evidence"
 	gitpkg "github.com/aitestmanagement/gtms-cli/internal/git"
 	"github.com/aitestmanagement/gtms-cli/internal/id"
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 	"github.com/aitestmanagement/gtms-cli/internal/prompt"
 	"github.com/aitestmanagement/gtms-cli/internal/result"
+	"github.com/aitestmanagement/gtms-cli/internal/resulttime"
+	"github.com/aitestmanagement/gtms-cli/internal/runlabel"
 	"github.com/aitestmanagement/gtms-cli/internal/task"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
 )
@@ -62,6 +66,53 @@ type invocationError struct {
 
 func (e *invocationError) Error() string { return e.summary }
 func (e *invocationError) Unwrap() error { return e.err }
+
+// shapeRefusalError is the BUG-263 refusal returned by InvokeWithRoot for a
+// faulty manual result file (Decision 6 backstop). Its message names the file
+// (project-relative), the fault (field, and the step and its number when the
+// fault is in a step), and -- for any fault in steps -- the fixed line saying what
+// a step needs. It never contains the word "copy" (Decision 5).
+type shapeRefusalError struct {
+	rel   string
+	fault *evidence.Fault
+}
+
+func (e *shapeRefusalError) Error() string {
+	msg := e.rel + ": " + e.fault.Detail()
+	if note := e.fault.StepNote(); note != "" {
+		msg += "\n    " + note
+	}
+	return msg
+}
+
+// invocationFailurePrefix is the canonical system-level invocation-failure
+// wrap. The summary built below (InvokeWithRoot) is this prefix followed by the
+// underlying error's message, UNLESS it is replaced by a timeout/cancellation
+// diagnostic or appended to by a handoff-persist / task-move failure note.
+// SummaryIsCanonicalWrap depends on this being the single source of the prefix.
+const invocationFailurePrefix = "Adapter invocation failed: "
+
+// SummaryIsCanonicalWrap reports whether err wraps an *invocationError whose
+// human-readable summary is exactly the unmodified canonical
+// "Adapter invocation failed: <cause>" form, <cause> being the error's own
+// unwrap target. It returns false when the summary was REPLACED (adapter timed
+// out / cancelled) or APPENDED to (a handoff-persist or task-move failure note),
+// i.e. whenever the summary carries disclosure beyond the plain typed cause.
+//
+// BUG-183 / CODEX-001: a CLI branch that recognises a typed cause via errors.As
+// and substitutes a cleaned-up headline (suppressing the full summary via
+// output.AsDisplayed) must first confirm this predicate. errors.As still
+// matches a typed cause even when the summary was replaced or appended to, so
+// without this guard a persistence failure or a cancellation would be hidden
+// behind the headline. When this returns false the CLI must surface the full
+// summary instead.
+func SummaryIsCanonicalWrap(err error) bool {
+	var ie *invocationError
+	if !asInvocationError(err, &ie) || ie.err == nil {
+		return false
+	}
+	return ie.summary == invocationFailurePrefix+ie.err.Error()
+}
 
 // Started reports whether the adapter process (or asynchronous dispatch) was
 // launched for this invocation (ENH-222 Owner Decision 2026-10-27 #4). It is
@@ -220,6 +271,25 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 		return nil, err
 	}
 
+	// BUG-263 Decision 6: refuse a faulty manual result file BEFORE any state is
+	// created. The four reserved execute adapters are already refused in
+	// cli/execute.go before Invoke is reached (single and folder paths), so in the
+	// CLI flow this backstop fires only for a project's OWN adapter under the
+	// manual framework -- the one isMode3ExecuteAdapterName does not recognise but
+	// adapter.IsManualFramework does (Decision 6). It runs before
+	// enforceArtefactOwnership, so a refusal leaves no reservation, task file,
+	// result contract or adapter run behind. Eligibility (Decision 8) keeps a file
+	// that is missing, unparseable or contract-invalid on its existing error path.
+	if resolved.Command == "execute" && IsManualFramework(resolved) {
+		rel := filepath.ToSlash(filepath.Join(layout.Current().Manual, "records", target+"--manual.result.yaml"))
+		rp := filepath.Join(projectRoot, layout.Current().Manual, "records", target+"--manual.result.yaml")
+		if data, ok := EligibleForShapeCheck(rp, target, "manual"); ok {
+			if f, ferr := evidence.InspectResultShape(data); ferr == nil && f != nil {
+				return nil, &shapeRefusalError{rel: rel, fault: f}
+			}
+		}
+	}
+
 	// The second half of the same boundary: for every automate invocation the
 	// wiring index is proved COMPLETE, and for the Tier 0 path the artefact this
 	// run will write is planned HERE, from the owner just proved, refused if any
@@ -313,12 +383,27 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 		Reference:   flags.Reference,
 		Environment: flags.Environment,
 		ExecutedBy:  flags.ExecutedBy,
+		Run:         flags.Run,        // ENH-240: effective run label rides task -> handoff + execution record
+		ExecutedAt:  flags.ExecutedAt, // ENH-254: --executed-at value rides task -> handoff + execution record, and survives to async completion
 	}
 
 	// Set framework for automate, execute, and prime commands using the precedence chain:
 	// CLI flag -> config field -> adapter name
 	if resolved.Command == "automate" || resolved.Command == "execute" || resolved.Command == "prime" {
 		tf.Framework = ResolveFramework(resolved, flags.Framework)
+	}
+
+	// ENH-263 / REV-391 (CLAUDE-001, CODEX-001): capture the link record's artefact
+	// path and hash the execute resolved, on the task file, BEFORE the adapter runs.
+	// For a script execute these are the wiring artefact (flags.ArtefactFile, already
+	// project-relative slash) and the hash the run used (flags.ArtefactHash, the accepted
+	// hash after any script-drift acceptance). They become the one source for the
+	// execution record's artefact/artefact_hash, surviving to an async finalisation. A
+	// manual/prime execute carries no artefact hash, so these stay empty and the record
+	// uses test_case_hash instead.
+	if resolved.Command == "execute" && flags.ArtefactHash != "" {
+		tf.ArtefactPath = filepath.ToSlash(flags.ArtefactFile)
+		tf.ArtefactHash = flags.ArtefactHash
 	}
 
 	// Set automate-specific task file fields
@@ -383,6 +468,7 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 		Framework:    tf.Framework,
 		ExecutedBy:   tf.ExecutedBy,
 		Environment:  tf.Environment,
+		Run:          result.RunLabel(tf.Run), // ENH-240
 	}
 	stampGitContext(ctx, projectRoot, rc)
 
@@ -432,26 +518,7 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 			tmplPath = filepath.Join(projectRoot, tmplPath)
 		}
 
-		promptVars := map[string]string{
-			"reference":        ac.Reference,
-			"testcase":         ac.TestCase,
-			"testcase_content": ac.TestCaseContent,
-			"output_dir":       ac.OutputDir,
-			"output_subdir":    ac.OutputSubdir,
-			"artefact_file":    ac.ArtefactFile,
-			"testcase_file":    ac.TestCaseFile,
-			"branch":           ac.Branch,
-			"framework":        flags.Framework,
-			"focus":            flags.Focus,
-			"context":          ac.Context,
-			"context_file":     ac.ContextFile,
-			"guides":           ac.Guides,
-			"environment":      ac.Environment,
-			"tc_ids":           ac.TestCaseIDs,
-			"tc_name":          ac.TestCaseName,
-		}
-
-		assembled, err := prompt.Assemble(tmplPath, promptVars)
+		assembled, err := prompt.Assemble(tmplPath, promptVars(ac, flags.Framework, flags.Focus))
 		if err != nil {
 			return nil, fmt.Errorf("assembling prompt: %w", err)
 		}
@@ -504,7 +571,7 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 		if rcErr != nil {
 			warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", rcErr))
 		} else {
-			_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, flags.Owner)
+			_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, flags.Owner, nil)
 			warnings = append(warnings, pWarn...)
 			if pErr != nil {
 				warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", pErr))
@@ -619,7 +686,7 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 
 	if err != nil {
 		// Adapter invocation failed at the system level
-		summary := fmt.Sprintf("Adapter invocation failed: %s", err.Error())
+		summary := invocationFailurePrefix + err.Error()
 		if ctx.Err() == context.DeadlineExceeded {
 			summary = fmt.Sprintf("adapter timed out after %s", effectiveTimeoutStr(resolved))
 		} else if ctx.Err() == context.Canceled {
@@ -858,7 +925,72 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 
 	// 12b. Handle result based on mode
 	if resolved.Mode == "sync" {
-		invokeRes, invokeErr := handleSyncResult(ctx, projectRoot, cfg, tf, resultPath, resolved, invResult, ac.OutputDir, preInvokeFiles, flags.ArtefactHash, ac.ArtefactFile, flags.Owner)
+		invokeRes, invokeErr := handleSyncResult(ctx, projectRoot, cfg, tf, resultPath, resolved, invResult, ac.OutputDir, preInvokeFiles, flags.ArtefactHash, ac.ArtefactFile, flags.Owner, ac.ManualResultBytes)
+
+		// ENH-249 Decision 3 / AC1 / AC4b: GTMS writes the environment: line into the manual
+		// result file after a SUCCESSFUL synchronous prime, inside the contract block. It runs
+		// for every prime success -- even with no --env (ac.Environment == "") -- so that any
+		// environment key a prime adapter wrote of its own (possibly MORE THAN ONE, which a
+		// strict YAML reader rejects) is removed FIRST, in full. Running BEFORE the run write
+		// matters (ENH-249 T2): it clears those duplicate keys so the run writer's parse and
+		// insert-after-framework are not defeated, and it inserts GTMS's single line after
+		// framework: -- the run: line written next then slots in between, giving the contract
+		// order framework / run / environment (tc-3422676a). A write failure routes the prime to
+		// error/. Keyed on the command dimension, not tier/mode (CLAUDE rule 2).
+		if invokeErr == nil && invokeRes != nil && invokeRes.Status == "complete" &&
+			resolved.Command == "prime" {
+			manualResultPath := filepath.Join(projectRoot, layout.Current().Manual, "records", target+"--manual.result.yaml")
+			if werr := envlabel.WriteEnvOnPrime(manualResultPath, ac.Environment); werr != nil {
+				now := time.Now().UTC().Format(time.RFC3339)
+				summary := fmt.Sprintf("recording the environment on the result file failed: %v", werr)
+				if perr := persistTerminal(resultPath, map[string]interface{}{
+					"status":    "error",
+					"summary":   summary,
+					"completed": now,
+				}, nil); perr != nil {
+					return nil, failAfterInvocation(projectRoot, tf, fmt.Errorf("%s (and recording it on the handoff failed: %w)", summary, perr))
+				}
+				tf.Error = summary
+				if moveErr := task.Move(projectRoot, tf, "error"); moveErr != nil {
+					return nil, fmt.Errorf("moving task file to error/: %w", moveErr)
+				}
+				invokeRes.Status = "error"
+				invokeRes.Summary = summary
+				return invokeRes, nil
+			}
+		}
+
+		// ENH-240 Decision 4 / AC5a / CODEX-004 (#4): GTMS writes the run: line into the
+		// manual result file ONLY after the synchronous prime is validated as a SUCCESS --
+		// handleSyncResult has read and validated the contract and returned status
+		// "complete". A failed prime (any non-complete status, or an invocation error) is
+		// not touched. If the run write itself fails, the prime is routed to error/ so it
+		// never reports success with the name missing. Keyed on the command dimension, not
+		// tier/mode (CLAUDE rule 2). Runs AFTER the environment strip above so a duplicate
+		// adapter environment key cannot defeat the insert-after-framework clean check.
+		if invokeErr == nil && invokeRes != nil && invokeRes.Status == "complete" &&
+			resolved.Command == "prime" && ac.RunName != "" {
+			manualResultPath := filepath.Join(projectRoot, layout.Current().Manual, "records", target+"--manual.result.yaml")
+			if werr := runlabel.VerifyOrWriteRunOnPrime(manualResultPath, ac.RunName); werr != nil {
+				now := time.Now().UTC().Format(time.RFC3339)
+				summary := fmt.Sprintf("recording the run label on the result file failed: %v", werr)
+				if perr := persistTerminal(resultPath, map[string]interface{}{
+					"status":    "error",
+					"summary":   summary,
+					"completed": now,
+				}, nil); perr != nil {
+					return nil, failAfterInvocation(projectRoot, tf, fmt.Errorf("%s (and recording it on the handoff failed: %w)", summary, perr))
+				}
+				tf.Error = summary
+				if moveErr := task.Move(projectRoot, tf, "error"); moveErr != nil {
+					return nil, fmt.Errorf("moving task file to error/: %w", moveErr)
+				}
+				invokeRes.Status = "error"
+				invokeRes.Summary = summary
+				return invokeRes, nil
+			}
+		}
+
 		if invokeRes != nil && testCaseReadErr != nil {
 			invokeRes.Warnings = append(invokeRes.Warnings, fmt.Sprintf("Test case file found but could not be read: %v", testCaseReadErr))
 		}
@@ -875,6 +1007,111 @@ func InvokeWithRoot(ctx context.Context, projectRoot string, cfg *config.Config,
 		Filename: tf.Filename(),
 		Target:   target,
 	}, nil
+}
+
+// applyRunUpdate adds a run update to a terminal-handoff updates map ONLY when it changes
+// the handoff (ENH-240 Decision 9 / AC12b / CODEX-003 / CODEX-005). GTMS owns the run key,
+// but the decision is made from the RAW on-disk run (value + presence), not the tolerant
+// decoded value: a non-empty effective run is written when the raw value differs; an empty
+// effective run deletes the key only when one is present; otherwise nothing is added, so a
+// no-run handoff is never rewritten just for run. resultPath is the handoff being
+// finalised; an unreadable raw run falls back to writing a non-empty effective run and
+// leaving an empty one alone.
+func applyRunUpdate(updates map[string]interface{}, resultPath, effective string) {
+	rawRun, rawIsString, present, rerr := result.RawRun(resultPath)
+	if rerr != nil {
+		if effective != "" {
+			updates["run"] = effective
+		}
+		return
+	}
+	if val, change := runUpdateIfChanged(rawRun, rawIsString, present, effective); change {
+		updates["run"] = val
+	}
+}
+
+// applyExecutedAtUpdate owns the handoff executed_at key on a Tier 1 / built-in execute
+// terminal write the way applyRunUpdate owns run (ENH-254 / REV-316 CLAUDE-003). On these
+// tiers only --executed-at may supply the time (Decision 2): the flag value (already
+// validated at command start) is written when set, and otherwise any executed_at the
+// adapter wrote to its handoff is DELETED. Without this, a Tier 1 adapter that writes
+// {result_file} could leave an unchecked or backdated executed_at that WriteExecuteResultsFile
+// then copies into the committed execution record and the readers use to order results.
+func applyExecutedAtUpdate(updates map[string]interface{}, resultPath, flagValue string) {
+	if flagValue != "" {
+		updates["executed_at"] = flagValue
+		return
+	}
+	if _, _, present, err := result.RawExecutedAt(resultPath); err == nil && present {
+		updates["executed_at"] = result.DeleteField
+	}
+}
+
+// runUpdateIfChanged returns the run update to apply and whether it changes anything, from
+// the RAW on-disk run (value, string-ness, presence) and the effective run (ENH-240
+// CODEX-005; CODEX-001 cycle 3). A non-empty effective run is left alone ONLY when the
+// existing node is a !!str exactly equal to it -- so an adapter's unquoted run: 123 /
+// true / 2026-11-29 whose text matches is still overwritten with the quoted string. An
+// empty effective run deletes the key whenever one is present.
+func runUpdateIfChanged(rawRun string, rawIsString, rawPresent bool, effective string) (val interface{}, change bool) {
+	if effective != "" {
+		if rawPresent && rawIsString && rawRun == effective {
+			return nil, false
+		}
+		return effective, true
+	}
+	if rawPresent {
+		return result.DeleteField, true
+	}
+	return nil, false
+}
+
+// reconcileEnvironmentFromDisk owns the handoff environment key at a terminal write that carries
+// no decoded contract in scope (the two Tier 1 exit paths in handleSyncResult). It reads the
+// on-disk handoff -- decoded, so a merge-key-supplied environment is seen (CODEX-004) -- and
+// applies ReconcileEnvironment, mirroring how the rc-bearing sites own it (ENH-249 Decision 7 /
+// CLAUDE-002 / CODEX-001). A read error falls back to writing a non-empty launch value and
+// leaving an empty one alone. The throwaway rc is used only to compute the update.
+func reconcileEnvironmentFromDisk(resultPath, launchEnv string, updates map[string]interface{}) {
+	rc, err := result.Read(resultPath)
+	if err != nil {
+		if launchEnv != "" {
+			updates["environment"] = launchEnv
+		}
+		return
+	}
+	ReconcileEnvironment(resultPath, rc, launchEnv, updates)
+}
+
+// promptVars builds the {placeholder} -> value map used to assemble a prompt template.
+//
+// This is the prompt surface of the adapter variable contract (16 keys). It is a
+// DIFFERENT, smaller set than the Tier 1 command-template variables (tier1Vars in
+// tier1.go): command-only names such as {prompt}, {task_id} and {result_file} are absent
+// because they are incoherent inside a prompt, and {framework} is present here but not on
+// the Tier 1 surface. The declared set lives in varcontract.go and varcontract_test.go
+// checks the keys of this map against it, so an accidental addition or omission fails a
+// test. framework and focus are read from the command flags (not the AdapterContext),
+// preserving the original behaviour.
+func promptVars(ac *AdapterContext, framework, focus string) map[string]string {
+	return map[string]string{
+		"reference":        ac.Reference,
+		"testcase":         ac.TestCase,
+		"testcase_content": ac.TestCaseContent,
+		"output_dir":       ac.OutputDir,
+		"output_subdir":    ac.OutputSubdir,
+		"artefact_file":    ac.ArtefactFile,
+		"testcase_file":    ac.TestCaseFile,
+		"branch":           ac.Branch,
+		"framework":        framework,
+		"focus":            focus,
+		"context":          ac.Context,
+		"context_file":     ac.ContextFile,
+		"guides":           ac.Guides,
+		"environment":      ac.Environment,
+		"tc_ids":           ac.TestCaseIDs,
+		"tc_name":          ac.TestCaseName,
+	}
 }
 
 // buildAdapterContext creates the AdapterContext with command-specific field values.
@@ -900,6 +1137,7 @@ func buildAdapterContext(projectRoot, taskID string, resolved *ResolvedAdapter, 
 		Context:        flags.Context,
 		ContextFile:    flags.ContextFile,
 		Environment:    flags.Environment,
+		RunName:        flags.Run, // ENH-240: effective run label -> {run} / GTMS_RUN
 	}
 
 	// ENH-168: resolve the directory the adapter (Tier 1/2) runs in. Defaults to the
@@ -1060,6 +1298,35 @@ func normalizeReservedMode3Runtime(rc *result.ResultContract) map[string]interfa
 // overwrite is still replaced by a readable, canonical error document that no
 // reader attributes to a wired framework. summary/log are the recovery diagnostics
 // and completed is the recovery timestamp.
+// resolveExecuteExecutedAt decides the executed_at value to store for an execute result
+// (ENH-254 Decisions 2 and 3). It reads the raw executed_at node the adapter may have written
+// to resultPath: a valid scalar RFC3339 string within the clock allowance of now (the recorded
+// time) is normalised to whole-second UTC "Z" and WINS over the flag; the flag value
+// (tf.ExecutedAt, already validated at command start) is used when the adapter wrote none; and
+// when neither supplied one, it returns "". A present-but-bad adapter value (a non-string, an
+// empty value, an unparseable time, or a time more than the allowance ahead of now) returns a
+// non-nil error -- the caller turns that result into an error naming the field, storing no
+// executed_at. A create/automate/prime caller must not call this; it is execute-only.
+func resolveExecuteExecutedAt(resultPath string, tf *task.TaskFile, now time.Time) (string, error) {
+	raw, isString, present, rerr := result.RawExecutedAt(resultPath)
+	if rerr == nil && present {
+		if !isString || raw == "" {
+			return "", fmt.Errorf("executed_at must be an RFC3339 time with a zone, e.g. 2026-11-26T17:07:00Z")
+		}
+		norm, perr := resulttime.ParseSupplied(raw)
+		if perr != nil {
+			return "", perr
+		}
+		t, _ := time.Parse(time.RFC3339, norm)
+		if !resulttime.WithinAllowance(t, now) {
+			return "", fmt.Errorf("executed_at %q is more than 5 minutes after the time GTMS recorded the result", raw)
+		}
+		return norm, nil
+	}
+	// Adapter wrote no usable executed_at node -- fall back to the flag (empty when not given).
+	return tf.ExecutedAt, nil
+}
+
 func canonicalReservedExecuteErrorContract(ctx context.Context, projectRoot string, tf *task.TaskFile, resolved *ResolvedAdapter, summary, log, completed string) *result.ResultContract {
 	rc := &result.ResultContract{
 		Task:        tf.ID,
@@ -1076,6 +1343,7 @@ func canonicalReservedExecuteErrorContract(ctx context.Context, projectRoot stri
 		Completed:   completed,
 		ExecutedBy:  tf.ExecutedBy,
 		Environment: tf.Environment,
+		Run:         result.RunLabel(tf.Run), // ENH-240
 	}
 	stampGitContext(ctx, projectRoot, rc)
 	return rc
@@ -1118,7 +1386,7 @@ func persistReservedMode3Handoff(path string, updates map[string]interface{}, rc
 // rediscovered -- so the BUG-191 unusable-contract recovery can stamp the
 // overlay-join `artefact` field from state GTMS holds, never from the adapter's
 // unparseable document. Empty on paths that have no artefact (e.g. automate).
-func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Config, tf *task.TaskFile, resultPath string, resolved *ResolvedAdapter, invResult *InvocationResult, outputDir string, preInvokeFiles map[string]struct{}, artefactHash string, artefactPath string, owner *testcase.Owner) (res *InvokeResult, retErr error) {
+func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Config, tf *task.TaskFile, resultPath string, resolved *ResolvedAdapter, invResult *InvocationResult, outputDir string, preInvokeFiles map[string]struct{}, artefactHash string, artefactPath string, owner *testcase.Owner, manualCopy []byte) (res *InvokeResult, retErr error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	// ENH-191: capture the wiring execute adapter written during a sync
@@ -1180,6 +1448,52 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 					"summary":   summary,
 					"log":       originalContent,
 					"completed": now,
+					// ENH-254 Decision 3 (REV-316 CODEX-002): a result GTMS records as an
+					// error has no supplied time. completed is now (above); delete any
+					// adapter-written executed_at so the error is ordered by its recorded
+					// time, not an old or impossible supplied time. Harmless on a
+					// non-execute recovery, which never carries the key.
+					"executed_at": result.DeleteField,
+				}
+				// ENH-240 / AC12b / CODEX-005: own the run key on the invalid-contract
+				// recovery too, for execute/prime only and only when it changes.
+				// ENH-249 Decision 7 (CLAUDE-002 / CODEX-001): own the environment key the
+				// same way, so a status read of this recovered handoff agrees with the record.
+				if resolved.Command == "execute" || resolved.Command == "prime" {
+					applyRunUpdate(recoveryUpdate, resultPath, tf.Run)
+					ReconcileEnvironment(resultPath, rc, tf.Environment, recoveryUpdate)
+				}
+				// BUG-233 (AC2a): an invalid replaced contract -- e.g. status: complete with
+				// no result -- is rewritten as status: error here. Restore GTMS's five owned
+				// identity fields, the test case id in target and the task's framework, so the
+				// error handoff is seen by status/map/gaps (not an earlier result) and gtms
+				// delete attributes it. Mirrors the valid-terminal restore above and the two
+				// neighbouring Tier 2 exits. The reserved Mode 3 branch below overrides
+				// framework/mode with manual/sync (its canonical contract already carries all
+				// five), so setting them here is harmless and correct for the non-reserved
+				// branch. Each value is GTMS-owned, written unconditionally like
+				// recordNonTerminalExecuteError.
+				recoveryUpdate["command"] = resolved.Command
+				recoveryUpdate["task"] = tf.ID
+				recoveryUpdate["adapter"] = resolved.Name
+				recoveryUpdate["mode"] = resolved.Mode
+				if tf.Created != "" {
+					recoveryUpdate["created"] = tf.Created
+				}
+				if tf.Target != "" {
+					recoveryUpdate["target"] = tf.Target
+				}
+				if tf.Framework != "" {
+					recoveryUpdate["framework"] = tf.Framework
+				}
+				// ENH-274 Decision 5 / AC3a: executed_by is GTMS-owned on an execute. This
+				// invalid-contract recovery merges onto the script's parsed contract (rc), so
+				// without this a script-written executed_by would survive -- the launch name
+				// replaces it, or it is removed when no name was worked out. This path is only
+				// reached for a terminal-status script contract; the command guard keeps a
+				// same-named automate/prime adapter untouched.
+				if resolved.Command == "execute" {
+					ReconcileExecutedBy(resultPath, rc, tf.ExecutedBy, recoveryUpdate)
 				}
 				if reservedMode3 {
 					// REV-273 CLAUDE-002 / CODEX-001: framework and mode are GTMS-owned
@@ -1279,19 +1593,77 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 				rc.Framework = tf.Framework
 				restoreUpdates["framework"] = tf.Framework
 			}
-			if rc.ExecutedBy == "" && tf.ExecutedBy != "" {
+			// ENH-274 Decision 5: on execute, executed_by is GTMS-owned -- the name worked
+			// out at launch (tf.ExecutedBy) replaces whatever a Tier 2 adapter wrote into the
+			// contract, a dropped line is restored, and with no name worked out an
+			// adapter-written line is removed (AC2b/AC2c/AC3a). automate/prime keep the
+			// previous restore-only behaviour so their contracts are unchanged. Command-scoping
+			// mirrors the completed/executed_at guards below.
+			if resolved.Command == "execute" {
+				ReconcileExecutedBy(resultPath, rc, tf.ExecutedBy, restoreUpdates)
+			} else if rc.ExecutedBy == "" && tf.ExecutedBy != "" {
 				rc.ExecutedBy = tf.ExecutedBy
 				restoreUpdates["executed_by"] = tf.ExecutedBy
 			}
-			if rc.Environment == "" && tf.Environment != "" {
+			// ENH-249 Decision 7: on execute and prime, environment is GTMS-owned on the
+			// handoff -- the effective value worked out at launch (tf.Environment) replaces an
+			// adapter-written value, and an adapter-written value is removed when GTMS has none.
+			// automate keeps the previous restore-only behaviour (automate --env is unchanged),
+			// mirroring the executed_by command-scoping above.
+			if resolved.Command == "execute" || resolved.Command == "prime" {
+				ReconcileEnvironment(resultPath, rc, tf.Environment, restoreUpdates)
+			} else if rc.Environment == "" && tf.Environment != "" {
 				rc.Environment = tf.Environment
 				restoreUpdates["environment"] = tf.Environment
+			}
+			// ENH-240 / Decision 9 / AC12b / CODEX-003 / CODEX-005: GTMS owns the handoff
+			// run key, but only on execute and prime (create/automate never carry a run),
+			// and only when it actually changes -- applyRunUpdate decides from the RAW
+			// on-disk run, so a no-run Tier 2 execute/prime whose adapter wrote no run key
+			// is NOT rewritten just for run. rc.Run (used by the execution record) is still
+			// set to the effective run.
+			if resolved.Command == "execute" || resolved.Command == "prime" {
+				rc.Run = result.RunLabel(tf.Run)
+				applyRunUpdate(restoreUpdates, resultPath, tf.Run)
 			}
 			// BUG-083 (Part A): Tier 2 heredocs overwrite target with the artefact path;
 			// restore tf.Target so the ENH-146 reader overlay can join the handoff to wiring.
 			if rc.Target != tf.Target {
 				rc.Target = tf.Target
 				restoreUpdates["target"] = tf.Target
+			}
+			// BUG-233 (Decision 1 & 2): GTMS owns the five identity fields. A Tier 2
+			// adapter that replaced the contract with only status/result/summary left
+			// them out (or wrote a wrong value); put GTMS's own back -- on rc (so the
+			// pipeline/execution record names the adapter, AC4) and in restoreUpdates (so
+			// the durable handoff carries them). Without command: execute the BUG-130
+			// structural guard IsTerminalExecuteContract drops the run, so status/map/gaps
+			// show an earlier result, isAlreadyPassing never skips it, and gtms delete
+			// cannot attribute it. Mirrors recordNonTerminalExecuteError and
+			// recoverUnusableContract, the two neighbouring Tier 2 exits. Applies to every
+			// command (create/automate/execute/prime); each != guard keeps a correct full
+			// contract write-free (AC12). For a reserved Mode 3 execute adapter
+			// normalizeReservedMode3Runtime already ran above, so mode is a no-op here and
+			// command/adapter/task/created are added (AC11).
+			if rc.Command != resolved.Command {
+				rc.Command = resolved.Command
+				restoreUpdates["command"] = resolved.Command
+			}
+			if rc.Task != tf.ID {
+				rc.Task = tf.ID
+				restoreUpdates["task"] = tf.ID
+			}
+			if rc.Adapter != resolved.Name {
+				rc.Adapter = resolved.Name
+				restoreUpdates["adapter"] = resolved.Name
+			}
+			if rc.Mode != resolved.Mode {
+				rc.Mode = resolved.Mode
+				restoreUpdates["mode"] = resolved.Mode
+			}
+			if tf.Created != "" && rc.Created != tf.Created {
+				rc.Created = tf.Created
+				restoreUpdates["created"] = tf.Created
 			}
 			// Re-stamp Git context unconditionally -- the adapter does not
 			// own this metadata. Tier 2 scripts that DO set git fields
@@ -1308,7 +1680,7 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 					restoreUpdates["git-branch"] = branch
 				}
 			}
-			if dirty, gErr := gitpkg.IsDirty(ctx, projectRoot); gErr == nil {
+			if dirty, gErr := gitDirtyOutsideGTMS(ctx, projectRoot); gErr == nil {
 				if rc.GitDirty == nil || *rc.GitDirty != dirty {
 					rc.GitDirty = &dirty
 					restoreUpdates["git-dirty"] = dirty
@@ -1338,21 +1710,38 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 				restoreUpdates["summary"] = capped
 				rc.Summary = capped
 			}
-			// ENH-188 (seventh owner approval): GTMS stamps `completed` on a
-			// VALID TERMINAL Tier 2 EXECUTE contract only when the adapter omitted
-			// it. This is reached only after terminal-contract validation
+			// ENH-254 (Decision 1-3, supersedes ENH-188): on a VALID TERMINAL Tier 2
+			// EXECUTE contract, GTMS OWNS `completed` -- whatever the adapter wrote
+			// there is replaced with GTMS's recorded time (now), on complete, error
+			// and skip alike. This is reached only after terminal-contract validation
 			// (result.Validate passed above), so it never rescues a missing,
 			// unreadable, malformed or non-terminal contract -- those were already
-			// routed to recovery or to recordNonTerminalExecuteError. Without this,
-			// a conforming adapter that reports status+result but no completed
-			// would never satisfy isAlreadyPassing (it reads completed), so bulk
-			// execute would rerun it forever once the exit-code fallback (which
-			// stamped completed) was retired. An adapter-provided completed value
-			// is authoritative and left unchanged. Applies to terminal complete,
-			// error and skip alike (all pass through this block).
-			if resolved.Command == "execute" && rc.Completed == "" {
+			// routed to recovery or to recordNonTerminalExecuteError.
+			//
+			// `executed_at` (the time the test ran) is resolved separately: a valid
+			// adapter-written executed_at wins; else the --executed-at flag (tf.ExecutedAt);
+			// else none. A bad adapter executed_at makes this result an error naming the
+			// field, with no executed_at stored and completed still GTMS's time -- GTMS
+			// never swaps in the current time and carries on.
+			if resolved.Command == "execute" {
 				rc.Completed = now
 				restoreUpdates["completed"] = now
+				nowT, _ := time.Parse(time.RFC3339, now)
+				if execAt, eerr := resolveExecuteExecutedAt(resultPath, tf, nowT); eerr != nil {
+					rc.Status = "error"
+					rc.Result = ""
+					rc.Summary = fmt.Sprintf("adapter wrote a bad executed_at: %v", eerr)
+					// Clear the in-memory bad value too, so the execution record row
+					// buildPipelineRecords writes below carries no executed_at (AC2/AC11).
+					rc.ExecutedAt = ""
+					restoreUpdates["status"] = "error"
+					restoreUpdates["result"] = result.DeleteField
+					restoreUpdates["summary"] = rc.Summary
+					restoreUpdates["executed_at"] = result.DeleteField
+				} else if execAt != "" {
+					rc.ExecutedAt = result.ExecutedAtLabel(execAt)
+					restoreUpdates["executed_at"] = execAt
+				}
 			}
 			// Normalise rc.Artefact to a project-relative forward-slash path
 			// so records are portable across machines and worktrees. Tier 2
@@ -1427,15 +1816,26 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 
 			// Build pipeline records for sync tasks (BUG-023: call on both success and failure
 			// so that automation record's last-formal-result is updated to reflect the outcome)
-			wa, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner)
+			wa, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner, manualCopy)
 			wiringAdapter = wa
 			warnings = append(warnings, pWarn...)
 			if pErr != nil {
+				// ENH-265 Decision 5: a manual evidence-save failure is a hard error.
+				if ferr, hard := failIfManualEvidenceSave(projectRoot, resultPath, tf, pErr); hard {
+					return nil, ferr
+				}
 				warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", pErr))
 			}
 
-			// S2: Empty stdout (only warn if no files were produced either)
-			if strings.TrimSpace(invResult.Stdout) == "" && len(invResult.SavedFiles) == 0 {
+			// S2: Empty stdout (only warn if no files were produced either).
+			// ENH-211 Decision 2: gtms execute never adds this warning. An execute adapter
+			// is not expected to print anything or stream a file -- its outcome rides the
+			// result file -- so a quiet run says nothing about it, and the warning on every
+			// nightly result buried the real ones. Keyed on the command, not tier/mode
+			// (CLAUDE rule 2). This is the finished-result-file branch; the exit-code branch
+			// below carries the same guard with its own (deliberately different) predicate.
+			// create/automate/prime are unchanged (Decision 3).
+			if resolved.Command != "execute" && strings.TrimSpace(invResult.Stdout) == "" && len(invResult.SavedFiles) == 0 {
 				warnings = append(warnings, "Adapter produced no output.")
 			}
 
@@ -1547,6 +1947,13 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 			"summary":   invResult.Stdout,
 		}
 
+		// ENH-254: on a Tier 1 / built-in execute, `completed` is already GTMS's time
+		// (now, above). Own executed_at too: write the --executed-at flag when given,
+		// otherwise delete any value the adapter wrote to its handoff (REV-316 CLAUDE-003).
+		if resolved.Command == "execute" {
+			applyExecutedAtUpdate(updates, resultPath, tf.ExecutedAt)
+		}
+
 		// Convert SavedFiles to relative paths (always compute, even if empty).
 		// REV-245: canonical relativisation keeps artefact paths project-relative
 		// when the project root is reached through a symlink or junction.
@@ -1625,6 +2032,15 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 			updates["summary"] = result.CapSummary(summaryText)
 		}
 
+		// ENH-240 CODEX-002 (cycle 3): converge the run key on the Tier 1 exit-0 terminal
+		// handoff too (execute/prime only), so a Tier 1 adapter that wrote to its handoff
+		// cannot change or add a run GTMS does not own -- type-aware, deleting when empty.
+		// ENH-249 Decision 7 (CLAUDE-002 / CODEX-001): own the environment key the same way.
+		if resolved.Command == "execute" || resolved.Command == "prime" {
+			applyRunUpdate(updates, resultPath, tf.Run)
+			reconcileEnvironmentFromDisk(resultPath, tf.Environment, updates)
+		}
+
 		// ENH-130: check result.Update errors at terminal write sites.
 		// BUG-209 section 9: Tier 1 has no other record of the outcome, so a run whose
 		// terminal write did not land is never a pass, whatever the adapter's exit code,
@@ -1645,18 +2061,26 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 			warnings = append(warnings, "Adapter ran successfully but produced 0 files. Expected <gtms-file> delimited output or files written to the output directory.")
 		}
 
-		// S2: Empty stdout (only warn if no artifacts were found either)
-		if strings.TrimSpace(invResult.Stdout) == "" && artifactCount == 0 {
+		// S2: Empty stdout (only warn if no artifacts were found either).
+		// ENH-211 Decision 2: gtms execute never adds this warning (see the finished-result-file
+		// branch above for the reasoning). Same command guard; the artefact predicate here counts
+		// output-dir files (artifactCount), not just streamed ones, which is why the two predicates
+		// are deliberately not unified. create/automate/prime are unchanged (Decision 3).
+		if resolved.Command != "execute" && strings.TrimSpace(invResult.Stdout) == "" && artifactCount == 0 {
 			warnings = append(warnings, "Adapter produced no output.")
 		}
 
 		// S3: Build pipeline records for completed sync tasks
 		rc, rcErr := result.Read(resultPath)
 		if rcErr == nil {
-			wa, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner)
+			wa, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner, manualCopy)
 			wiringAdapter = wa
 			warnings = append(warnings, pWarn...)
 			if pErr != nil {
+				// ENH-265 Decision 5: a manual evidence-save failure is a hard error.
+				if ferr, hard := failIfManualEvidenceSave(projectRoot, resultPath, tf, pErr); hard {
+					return nil, ferr
+				}
 				warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", pErr))
 			}
 			// ENH-096: merge adapter-injected warnings from the result contract
@@ -1715,6 +2139,12 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 	if contractResult != "" {
 		updates["result"] = contractResult
 	}
+	// ENH-254: own executed_at on the Tier 1 execute error/fail branch too -- write the
+	// flag when given, else delete any adapter-written value (REV-316 CLAUDE-003). An
+	// errored or failed run is a recorded result, so the flag applies to it.
+	if resolved.Command == "execute" {
+		applyExecutedAtUpdate(updates, resultPath, tf.ExecutedAt)
+	}
 	if logText := buildFailureLog(invResult.Stdout, invResult.Stderr); logText != "" {
 		updates["log"] = logText
 	}
@@ -1743,6 +2173,14 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 		updates["summary"] = result.CapSummary(summaryText)
 	}
 
+	// ENH-240 CODEX-002 (cycle 3): same type-aware run convergence on the Tier 1 non-zero
+	// (error / fail-exit-code) terminal handoff, execute/prime only.
+	// ENH-249 Decision 7 (CLAUDE-002 / CODEX-001): own the environment key the same way.
+	if resolved.Command == "execute" || resolved.Command == "prime" {
+		applyRunUpdate(updates, resultPath, tf.Run)
+		reconcileEnvironmentFromDisk(resultPath, tf.Environment, updates)
+	}
+
 	// BUG-209 section 9: as on the exit-0 branch above, including for a fail-exit-code
 	// run, which would otherwise route to complete/.
 	if updateErr := persistTerminal(resultPath, updates, nil); updateErr != nil {
@@ -1768,9 +2206,13 @@ func handleSyncResult(ctx context.Context, projectRoot string, cfg *config.Confi
 	// last-formal-result is updated to reflect the outcome (not left empty).
 	rc, rcErr := result.Read(resultPath)
 	if rcErr == nil {
-		_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner)
+		_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, rc, owner, manualCopy)
 		warnings = append(warnings, pWarn...)
 		if pErr != nil {
+			// ENH-265 Decision 5: a manual evidence-save failure is a hard error.
+			if ferr, hard := failIfManualEvidenceSave(projectRoot, resultPath, tf, pErr); hard {
+				return nil, ferr
+			}
 			warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", pErr))
 		}
 	}
@@ -1844,6 +2286,11 @@ func recordNonTerminalExecuteError(ctx context.Context, projectRoot string, cfg 
 		"summary":   summary,
 		"completed": now,
 		"attempts":  1,
+		// ENH-254 Decision 3 (REV-316 CLAUDE-002): a result GTMS records as an error has
+		// no supplied time. completed is now; delete any executed_at the adapter wrote so
+		// the handoff is ordered by its recorded time, matching errRC below (which sets
+		// no executed_at, so the execution record and pipeline record carry none either).
+		"executed_at": result.DeleteField,
 	}
 	// Preserve the adapter's stdout+stderr in the log so a diagnostic is not lost.
 	if logText := buildFailureLog(invResult.Stdout, invResult.Stderr); logText != "" {
@@ -1874,7 +2321,7 @@ func recordNonTerminalExecuteError(ctx context.Context, projectRoot string, cfg 
 	if branch, gErr := gitpkg.CurrentBranch(ctx, projectRoot); gErr == nil && branch != rc.GitBranch {
 		updates["git-branch"] = branch
 	}
-	if dirty, gErr := gitpkg.IsDirty(ctx, projectRoot); gErr == nil && (rc.GitDirty == nil || *rc.GitDirty != dirty) {
+	if dirty, gErr := gitDirtyOutsideGTMS(ctx, projectRoot); gErr == nil && (rc.GitDirty == nil || *rc.GitDirty != dirty) {
 		updates["git-dirty"] = dirty
 	}
 	// CLAUDE-001 / CODEX-003 (REV-262): restore the GTMS-held identity and
@@ -1895,12 +2342,16 @@ func recordNonTerminalExecuteError(ctx context.Context, projectRoot string, cfg 
 	if tf.Created != "" {
 		updates["created"] = tf.Created
 	}
-	if tf.ExecutedBy != "" {
-		updates["executed_by"] = tf.ExecutedBy
-	}
-	if tf.Environment != "" {
-		updates["environment"] = tf.Environment
-	}
+	// ENH-274 Decision 5 / AC3a: executed_by is GTMS-owned on an execute, and this is the
+	// execute-only non-terminal/empty-status error recorder. The launch name replaces a
+	// script-written executed_by on rc; with no name worked out, an adapter-written line is
+	// removed (DeleteField) rather than left on the handoff. The errRC reconstruct below sets
+	// executed_by only from tf.ExecutedBy, so the two persistence routes agree.
+	ReconcileExecutedBy(resultPath, rc, tf.ExecutedBy, updates)
+	// ENH-249 Decision 7: own the handoff environment key (overwrite an adapter's value,
+	// delete it when GTMS has none), only when it changes. This recorder is execute-only.
+	ReconcileEnvironment(resultPath, rc, tf.Environment, updates)
+	applyRunUpdate(updates, resultPath, tf.Run) // ENH-240 / AC12b / CODEX-005: own the run key, only when it changes
 
 	var warnings []string
 	// BUG-084 caps so the contract stays bounded.
@@ -1951,6 +2402,9 @@ func recordNonTerminalExecuteError(ctx context.Context, projectRoot string, cfg 
 	if tf.Environment != "" {
 		errRC.Environment = tf.Environment
 	}
+	if tf.Run != "" {
+		errRC.Run = result.RunLabel(tf.Run) // ENH-240
+	}
 	if artefactHash != "" {
 		errRC.ArtefactHash = artefactHash
 	}
@@ -1997,7 +2451,8 @@ func recordNonTerminalExecuteError(ctx context.Context, projectRoot string, cfg 
 	// it). isAlreadyPassing consults this record and fails closed on it, so a
 	// rejected run can never be masked by an older pass even with an identity-free
 	// leftover handoff. WriteExecuteResultsFile keys on tf.Type.
-	_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, errRC, owner)
+	// ENH-265: an error recovery records no manual copy (the outcome is error).
+	_, pWarn, pErr := buildPipelineRecords(projectRoot, cfg, tf, errRC, owner, nil)
 	warnings = append(warnings, pWarn...)
 	if pErr != nil {
 		warnings = append(warnings, fmt.Sprintf("Pipeline record could not be written: %v", pErr))
@@ -2170,6 +2625,9 @@ func recoverUnusableContract(ctx context.Context, projectRoot string, tf *task.T
 	if tf.Environment != "" {
 		rc.Environment = tf.Environment
 	}
+	if tf.Run != "" {
+		rc.Run = result.RunLabel(tf.Run) // ENH-240: run is GTMS-held, survives a wholesale handoff rewrite
+	}
 	// Re-stamp Git context from the repository, matching the normal terminal
 	// Tier 2 path. GTMS stamped these at contract creation (invoker.go 336)
 	// and owns them outright; the environment, not the adapter, is the source.
@@ -2261,7 +2719,7 @@ func stampGitContext(ctx context.Context, projectRoot string, rc *result.ResultC
 	if branch, err := gitpkg.CurrentBranch(ctx, projectRoot); err == nil {
 		rc.GitBranch = branch
 	}
-	if dirty, err := gitpkg.IsDirty(ctx, projectRoot); err == nil {
+	if dirty, err := gitDirtyOutsideGTMS(ctx, projectRoot); err == nil {
 		rc.GitDirty = &dirty
 	}
 }
@@ -2280,7 +2738,7 @@ func stampGitContext(ctx context.Context, projectRoot string, rc *result.ResultC
 //     at gtms/execution/<task>--<tc>.results.yaml (ADR-020 / CON-016).
 //     Wiring is immutable on the execute path; the result contract under
 //     .gtms/results/ is the canonical store of the test outcome.
-func buildPipelineRecords(projectRoot string, cfg *config.Config, tf *task.TaskFile, rc *result.ResultContract, owner *testcase.Owner) (string, []string, error) {
+func buildPipelineRecords(projectRoot string, cfg *config.Config, tf *task.TaskFile, rc *result.ResultContract, owner *testcase.Owner, manualCopy []byte) (string, []string, error) {
 	switch tf.Type {
 	case "automate":
 		// ENH-191: return the wiring's execute adapter so the sync CLI path
@@ -2290,9 +2748,43 @@ func buildPipelineRecords(projectRoot string, cfg *config.Config, tf *task.TaskF
 		// directly and emit their own report.
 		return WriteAutomateWiring(projectRoot, cfg, tf, rc, owner)
 	case "execute":
-		return "", nil, WriteExecuteResultsFile(projectRoot, tf, rc)
+		// ENH-265: manualCopy carries the bytes GTMS read before the adapter ran
+		// on a manual execute (nil otherwise). WriteExecuteResultsFile writes it as
+		// the all-or-nothing evidence copy for a recorded manual result. ENH-263 /
+		// REV-391: it also returns a warning when a script record could not carry its
+		// launch-captured artefact/hash, surfaced here rather than dropped.
+		warns, werr := WriteExecuteResultsFile(projectRoot, tf, rc, manualCopy)
+		return "", warns, werr
 	}
 	return "", nil, nil
+}
+
+// failIfManualEvidenceSave turns a *ManualEvidenceSaveError returned by
+// buildPipelineRecords into a HARD execute failure (ENH-265 Decision 5): the
+// handoff is rewritten to an error with no result, the task (already in complete/)
+// is moved to error/, and nothing is recorded -- writeManualEvidencePair already
+// left neither the copy nor the execution record. It returns (err, true) for the
+// caller to return straight after, or (nil, false) when pErr is not a manual
+// evidence-save failure (an automated execution-record write failure stays a soft
+// warning, tc-9c17191c). Earlier results are in their own files and untouched.
+func failIfManualEvidenceSave(projectRoot, resultPath string, tf *task.TaskFile, pErr error) (error, bool) {
+	me, ok := AsManualEvidenceSaveError(pErr)
+	if !ok {
+		return nil, false
+	}
+	summary := me.Error()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if persistErr := persistTerminal(resultPath, map[string]interface{}{
+		"status":      "error",
+		"result":      result.DeleteField,
+		"summary":     summary,
+		"completed":   now,
+		"executed_at": result.DeleteField,
+	}, nil); persistErr != nil {
+		return failAfterInvocation(projectRoot, tf,
+			fmt.Errorf("%s (and recording it on the handoff failed: %w)", summary, persistErr)), true
+	}
+	return failAfterInvocation(projectRoot, tf, errors.New(summary)), true
 }
 
 // deriveOutputSubdir extracts the subdirectory path from a test case source path.
@@ -2522,7 +3014,9 @@ func invokeBuiltinAction(ac *AdapterContext, resolved *ResolvedAdapter, cfg *con
 	case "prime":
 		return BuiltinPrime(ac)
 	case "execute":
-		return BuiltinExecute(ac)
+		// ENH-274: the resolved adapter name (agent-execute vs manual-execute) selects the
+		// stored message verb inside BuiltinExecute.
+		return BuiltinExecute(ac, resolved.Name)
 	default:
 		return nil, fmt.Errorf("built-in adapter not available for command '%s'", resolved.Command)
 	}
@@ -3002,9 +3496,9 @@ var shippedPresetProducerSuffixes = map[string]struct{}{
 const shippedDemoCreateProducer = "_demo/adapters/create-demo.sh"
 
 // presetRefreshSentence is the exact actionable command for a non-demo shipped producer.
-// Plain `gtms init --force` is a no-op in an existing project (it lists presets and exits),
-// so the hint must name the preset form (REV-209 R2-CLAUDE-001 / R2-CODEX-002). ASCII `--`.
-const presetRefreshSentence = "Run gtms init --force --preset <preset>, replacing <preset> with manual, bats, or playwright -- use the preset originally used for this project."
+// ENH-237 OD5: bare `gtms init --force` now refreshes an existing project with its
+// recorded or detected preset, so the hint names that form (no --preset needed). ASCII `--`.
+const presetRefreshSentence = "Run gtms init --force to refresh this project's scaffold with its recorded or detected preset."
 
 // staleScaffoldProducerHint returns a one-line hint for a create whose output failed with a
 // stale pre-v2 header (BUG-203 AC6), or "" when the failure is not a stale-header failure.

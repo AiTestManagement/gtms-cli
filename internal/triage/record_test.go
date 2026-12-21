@@ -99,7 +99,8 @@ func TestReadVersionGuard(t *testing.T) {
 		versLine string
 		wantFrag string
 	}{
-		{"v2", "bats", "version: 2\n", "unsupported version 2"},
+		// ENH-257: versions 1 and 2 are READ; an out-of-range version is refused.
+		{"v3", "bats", "version: 3\n", "unsupported version 3"},
 		{"missing", "playwright", "", "no version"},
 		{"nan", "pester", "version: not-a-number\n", "malformed version"},
 	}

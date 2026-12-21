@@ -35,7 +35,7 @@ func TestSelectTriageRecordPath_SanitisesFrameworkNames(t *testing.T) {
 		t.Skipf("cannot create a filename containing a control character here (%v); this case produced NO evidence", err)
 	}
 
-	_, err := selectTriageRecordPath(root, "tc-11111111", "")
+	_, err := selectTriageRecordPath(root, "tc-11111111", "", TriageSelect{})
 	require.Error(t, err, "two records with no --framework must be an ambiguity error")
 	require.Contains(t, err.Error(), "multiple triage records exist",
 		"premise: the test must reach the ambiguity diagnostic, not some earlier failure")
@@ -55,7 +55,7 @@ func TestSelectTriageRecordPath_SanitisesWiringFrameworkNames(t *testing.T) {
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 
 	// No triage records at all, so selection falls through to the wiring path.
-	_, err := selectTriageRecordPath(root, "tc-22222222", "")
+	_, err := selectTriageRecordPath(root, "tc-22222222", "", TriageSelect{})
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "\x1b",
 		"no diagnostic on this path may carry a raw control character")

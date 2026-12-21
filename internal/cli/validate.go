@@ -281,6 +281,13 @@ func validateFolderArg(folder string) (string, error) {
 	return target.ValidateFolderArg(folder)
 }
 
+// trimPaddedTestCaseID delegates to target.TrimPaddedTestCaseID (BUG-192): it
+// removes trailing space separators from a TC-shaped ID only, and refuses a
+// padded ID whose trimmed name is an existing folder (same rule as Classify).
+func trimPaddedTestCaseID(root, t string) (string, error) {
+	return target.TrimPaddedTestCaseIDChecked(root, t)
+}
+
 // normaliseTarget delegates to target.NormaliseTarget.
 func normaliseTarget(t string) string {
 	return target.NormaliseTarget(t)
@@ -307,24 +314,12 @@ func looksLikeFilePath(value string) bool {
 	return filePathExtensions[ext]
 }
 
-// sanitizeForError truncates and cleans a target string for safe inclusion in error messages.
-// Prevents the error message itself from being an injection vector. Retained in cli
-// (not delegated) because create.go and framework_hint.go call it directly.
+// sanitizeForError renders a value for an error message via the one shared rule
+// (target.RenderInvisible, BUG-192): whitespace and invisible runes show as
+// <U+XXXX>, and long values are truncated without hiding them. Kept as a cli
+// wrapper because create.go and framework_hint.go call it directly.
 func sanitizeForError(s string) string {
-	runes := []rune(s)
-	if len(runes) > 40 {
-		s = string(runes[:40]) + "..."
-	}
-	// Replace control characters and common shell metacharacters for display
-	var b strings.Builder
-	for _, r := range s {
-		if r < 32 || r == 127 {
-			b.WriteRune('?')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return target.RenderInvisible(s)
 }
 
 // The control-character escaping rule formerly implemented here as

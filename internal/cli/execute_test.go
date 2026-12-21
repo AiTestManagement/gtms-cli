@@ -124,6 +124,8 @@ title: Path-safety regression
 		/* failFast */ false,
 		/* recursive */ false,
 		/* allowStale */ false,
+		/* runName */ "", /* runSet */ false, /* reassign */ false,
+		/* executedAt */ "", /* envSet */ false,
 	)
 	require.Error(t, err, "bulk execute must return a non-zero status when path-safety errored")
 
@@ -215,6 +217,9 @@ title: Safe wiring (second)
 			true,  /* failFast */
 			false, /* recursive */
 			false, /* allowStale */
+			"", false, false, /* runName, runSet, reassign */
+			"",    /* executedAt */
+			false, /* envSet */
 		)
 	})
 	require.Error(t, runErr, "bulk execute must return non-zero with errored>0 under --fail-fast")
@@ -321,6 +326,8 @@ title: Second manual TC
 		_ = runBulkExecute(cmd, root, "manual-folder",
 			"", "", "test-user", "",
 			false, false, false, false,
+			"", false, false, "",
+			false,
 		)
 	})
 
@@ -403,6 +410,8 @@ title: Unwired TC
 		runErr = runBulkExecute(cmd, root, "mixed-folder",
 			"", "", "test-user", "",
 			false, false, false, false,
+			"", false, false, "",
+			false,
 		)
 	})
 
@@ -488,6 +497,8 @@ title: BUG-165 dispatch regression
 			/* failFast */ false,
 			/* recursive */ false,
 			/* allowStale */ false,
+			/* runName */ "", /* runSet */ false, /* reassign */ false,
+			/* executedAt */ "", /* envSet */ false,
 		)
 	})
 

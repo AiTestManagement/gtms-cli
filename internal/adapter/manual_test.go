@@ -26,7 +26,7 @@ result: pass
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	mrf, err := parseManualResultFile(path)
+	mrf, _, err := parseManualResultFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "tc-12345678", mrf.TestCase)
 	assert.Equal(t, "abcdef0123456789", mrf.TestCaseHash)
@@ -44,7 +44,7 @@ result: fail
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	mrf, err := parseManualResultFile(path)
+	mrf, _, err := parseManualResultFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "fail", mrf.Result)
 }
@@ -59,7 +59,7 @@ result: skip
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	mrf, err := parseManualResultFile(path)
+	mrf, _, err := parseManualResultFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "skip", mrf.Result)
 }
@@ -72,14 +72,14 @@ func TestParseManualResultFile_MalformedYAML(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	_, err := parseManualResultFile(path)
+	_, _, err := parseManualResultFile(path)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not parse")
 	assert.Contains(t, err.Error(), "result.yaml")
 }
 
 func TestParseManualResultFile_FileNotFound(t *testing.T) {
-	_, err := parseManualResultFile("/nonexistent/path/result.yaml")
+	_, _, err := parseManualResultFile("/nonexistent/path/result.yaml")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "could not read")
 }
@@ -95,7 +95,7 @@ result: pass
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	mrf, err := parseManualResultFile(path)
+	mrf, _, err := parseManualResultFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "pass", mrf.Result)
 }
@@ -113,7 +113,7 @@ custom_field: some-value
 `
 	require.NoError(t, os.WriteFile(path, []byte(content), 0644))
 
-	mrf, err := parseManualResultFile(path)
+	mrf, _, err := parseManualResultFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "pass", mrf.Result)
 }
@@ -139,7 +139,7 @@ func TestParseManualResultFile_NullForms(t *testing.T) {
 			path := filepath.Join(dir, "result.yaml")
 			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0644))
 
-			mrf, err := parseManualResultFile(path)
+			mrf, _, err := parseManualResultFile(path)
 			require.NoError(t, err)
 			assert.Empty(t, mrf.Result, "YAML null form %q should normalise to empty string", tc.name)
 		})

@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
@@ -96,6 +97,19 @@ func Classify(root, arg string) (Result, error) {
 	// trailing "/" or "\" means the user wrote a directory, not a bare TC ID.
 	hadTrailingSeparator := strings.HasSuffix(arg, "/") || strings.HasSuffix(arg, "\\")
 
+	// BUG-192: trailing Unicode space separators (category Zs) after a
+	// test-case-shaped target are trimmed here, once, for every consumer. The
+	// folder signal is judged on the last NON-whitespace character, and a padded
+	// folder argument is never normalised.
+	if trimmed := TrimTrailingSpaceSeparators(arg); trimmed != arg {
+		tc, perr := classifyPadded(root, arg, trimmed)
+		if perr != nil {
+			return Result{}, perr
+		}
+		arg = tc
+		hadTrailingSeparator = false
+	}
+
 	// 1. Folder-safety gate on the COMPLETE input: backslash normalisation,
 	//    reserved-prefix, traversal, and invalid-character rejection. Reject
 	//    immediately on any violation -- do not fall through to TC rules. Length
@@ -159,6 +173,107 @@ func Classify(root, arg string) (Result, error) {
 	return Result{Kind: KindFolder, Target: cleaned}, nil
 }
 
+// TrimTrailingSpaceSeparators strips trailing Unicode space separators (category
+// Zs: U+0020, U+00A0, U+2007, U+202F, ...) and nothing else. Control whitespace
+// (tab, CR, LF), line and paragraph separators and format characters such as
+// U+200B are NOT trimmed, and leading whitespace is never trimmed (BUG-192
+// Owner Decisions 2 and 3). strings.TrimSpace is deliberately not used.
+func TrimTrailingSpaceSeparators(s string) string {
+	return strings.TrimRightFunc(s, func(r rune) bool { return unicode.Is(unicode.Zs, r) })
+}
+
+// isTCShaped reports whether the last segment of a cleaned target is TC-shaped
+// once lowercased and its .md suffix stripped (the same rule Classify applies).
+func isTCShaped(cleaned string) bool {
+	base := cleaned
+	if idx := strings.LastIndex(cleaned, "/"); idx >= 0 {
+		base = cleaned[idx+1:]
+	}
+	return IsTestCaseID(NormaliseTarget(strings.ToLower(base)))
+}
+
+// endsWithSeparator reports whether s ends in "/" or "\\".
+func endsWithSeparator(s string) bool {
+	return strings.HasSuffix(s, "/") || strings.HasSuffix(s, "\\")
+}
+
+// TrimPaddedTestCaseID is for callers that validate a bare test-case ID without
+// Classify (prime, triage <tc-id>, gaps). It returns arg with trailing space
+// separators removed ONLY when the result is TC-shaped and does not end in a
+// path separator; otherwise arg is returned unchanged so the refusal echoes the
+// original (rendered visibly by RenderInvisible).
+func TrimPaddedTestCaseID(arg string) string {
+	trimmed := TrimTrailingSpaceSeparators(arg)
+	if trimmed == arg || trimmed == "" || endsWithSeparator(trimmed) {
+		return arg
+	}
+	if !isTCShaped(trimmed) {
+		return arg
+	}
+	return trimmed
+}
+
+// TrimPaddedTestCaseIDChecked is TrimPaddedTestCaseID plus the existence-first
+// refusal Classify applies (BUG-192 REV-293 CLAUDE-001): when the argument was
+// actually padded and the trimmed name matches an existing folder, it returns
+// the visible folder-name diagnostic instead of silently treating the padded
+// argument as the unpadded name. An unpadded argument is returned untouched.
+func TrimPaddedTestCaseIDChecked(root, arg string) (string, error) {
+	trimmed := TrimPaddedTestCaseID(arg)
+	if trimmed == arg {
+		return arg, nil
+	}
+	if _, rerr := testcase.ResolveFolder(root, trimmed); rerr == nil {
+		return "", invalidCharsError(arg)
+	} else if !errors.Is(rerr, testcase.ErrFolderNotFound) {
+		return "", rerr
+	}
+	return trimmed, nil
+}
+
+// classifyPadded decides what a Zs-padded argument means. It returns the trimmed
+// argument to classify as a test case, or an error. A padded argument is never a
+// folder: an explicit folder shape, a non-TC shape, or a trimmed name that
+// exists as a folder is refused with the visible folder-name diagnostic.
+func classifyPadded(root, raw, trimmed string) (string, error) {
+	if trimmed == "" || endsWithSeparator(trimmed) {
+		_, err := validateFolderSafety(raw)
+		return "", refusal(err, raw)
+	}
+	// Traversal and reserved-prefix rejection run on the trimmed value, before any
+	// test-case dispatch. The refusal itself is rebuilt from the raw argument so
+	// the echo still shows the trailing padding (Owner Decision 4).
+	cleaned, ferr := validateFolderSafety(trimmed)
+	if ferr != nil {
+		_, rawErr := validateFolderSafety(raw)
+		return "", refusal(rawErr, raw)
+	}
+	if !isTCShaped(cleaned) {
+		return "", invalidCharsError(raw)
+	}
+	// Existence-first: a padded name matching a folder is neither the folder
+	// (folders are not normalised) nor the test case (existence-first wins).
+	if _, rerr := testcase.ResolveFolder(root, cleaned); rerr == nil {
+		return "", invalidCharsError(raw)
+	} else if !errors.Is(rerr, testcase.ErrFolderNotFound) {
+		return "", rerr
+	}
+	return trimmed, nil
+}
+
+// refusal returns err when non-nil, else the visible invalid-characters error.
+func refusal(err error, raw string) error {
+	if err != nil {
+		return err
+	}
+	return invalidCharsError(raw)
+}
+
+// invalidCharsError is the folder-name diagnostic with the value rendered visibly.
+func invalidCharsError(arg string) error {
+	return fmt.Errorf("folder name '%s' contains invalid characters -- use only letters, numbers, dashes, underscores, and forward slashes", sanitizeForError(arg))
+}
+
 // folderLengthOK enforces the folder-argument length limit. Split out so both
 // Classify (per classification) and ValidateFolderArg apply the identical bound.
 func folderLengthOK(folder string) error {
@@ -189,7 +304,7 @@ func segmentsHaveFoldedPrefix(input, prefix []string) bool {
 // echoing the ORIGINAL-cased suffix when one is present.
 func reservedPrefixError(casesPath, suffix string) error {
 	if suffix != "" {
-		return fmt.Errorf("don't include the %s/ prefix -- GTMS adds it automatically\n    Example: gtms create %s", casesPath, suffix)
+		return fmt.Errorf("don't include the %s/ prefix -- GTMS adds it automatically\n    Example: gtms create %s", casesPath, RenderInvisible(suffix))
 	}
 	return fmt.Errorf("don't include the %s/ prefix -- GTMS adds it automatically\n    Example: gtms create <folder>", casesPath)
 }
@@ -318,7 +433,7 @@ func validateFolderSafety(folder string) (string, error) {
 	}
 
 	if !folderArgPattern.MatchString(folder) {
-		return "", fmt.Errorf("folder name '%s' contains invalid characters -- use only letters, numbers, dashes, underscores, and forward slashes", sanitizeForError(folder))
+		return "", invalidCharsError(folder)
 	}
 
 	return folder, nil
@@ -361,21 +476,61 @@ func IsTestCaseID(target string) bool {
 	return strings.HasPrefix(base, "tc-") && len(base) > 3
 }
 
-// sanitizeForError truncates and cleans a target string for safe inclusion in error messages.
-// Prevents the error message itself from being an injection vector.
-func sanitizeForError(s string) string {
-	runes := []rune(s)
-	if len(runes) > 40 {
-		s = string(runes[:40]) + "..."
-	}
-	// Replace control characters and common shell metacharacters for display
-	var b strings.Builder
+// isInvisibleRune reports whether r would be invisible or indistinguishable in a
+// diagnostic. unicode.IsPrint alone is not enough: it accepts non-spacing marks,
+// so default-ignorable runes such as U+034F, the variation selectors and the
+// Hangul fillers would render as nothing (BUG-192 REV-293 CODEX-001). U+2800
+// BRAILLE PATTERN BLANK is a printable symbol with neither property, but it
+// renders as an empty cell, so it is listed explicitly (REV-296 CODEX-002).
+func isInvisibleRune(r rune) bool {
+	return r == ' ' || r == '⠀' || !unicode.IsPrint(r) ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+		unicode.Is(unicode.Variation_Selector, r)
+}
+
+// maxDisplayUnits is the truncation bound for echoed values in diagnostics.
+const maxDisplayUnits = 40
+
+// sanitizeForError truncates and renders a target string for safe inclusion in
+// error messages. It is the one rendering rule (BUG-192 Owner Decision 4).
+func sanitizeForError(s string) string { return RenderInvisible(s) }
+
+// RenderInvisible renders s for a diagnostic. Every rune that is not printable
+// (the ASCII space, tab, CR, LF, NBSP and other Zs, Zl, Zp, Cf such as U+200B,
+// C0/C1 controls, DEL) becomes <U+XXXX> (upper-case hex, at least four digits).
+// Values longer than 40 display units are cut to 40 plus "...", and then the
+// first invisible rune beyond the cut, with what follows it, is appended so an
+// invisible rune can never be hidden by truncation.
+func RenderInvisible(s string) string {
+	var units []string
+	var invisible []bool
 	for _, r := range s {
-		if r < 32 || r == 127 {
-			b.WriteRune('?')
+		if isInvisibleRune(r) {
+			invisible = append(invisible, true)
+			units = append(units, fmt.Sprintf("<U+%04X>", r))
 		} else {
-			b.WriteRune(r)
+			invisible = append(invisible, false)
+			units = append(units, string(r))
 		}
 	}
-	return b.String()
+	if len(units) <= maxDisplayUnits {
+		return strings.Join(units, "")
+	}
+	out := strings.Join(units[:maxDisplayUnits], "") + "..."
+	// Find the first invisible unit at or beyond the cut.
+	tail := -1
+	for i := maxDisplayUnits; i < len(units); i++ {
+		if invisible[i] {
+			tail = i
+			break
+		}
+	}
+	if tail >= 0 {
+		end := tail + maxDisplayUnits
+		if end > len(units) {
+			end = len(units)
+		}
+		out += strings.Join(units[tail:end], "")
+	}
+	return out
 }

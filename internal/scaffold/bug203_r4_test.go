@@ -58,7 +58,9 @@ func TestBUG203_R4_ForceDoesNotWriteThroughSymlinkedGitignore(t *testing.T) {
 		t.Skip("POSIX symlink test (Windows symlink creation needs privilege)")
 	}
 	dir := initGitRepo(t)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "gtms.config"), []byte("project:\n  name: x\n"), 0o644))
+	// ENH-238 OD2: the config must be valid (project.repo present) or init refuses
+	// before reaching the symlinked-.gitignore behaviour under test.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gtms.config"), []byte("project:\n  name: x\n  repo: org/x\n"), 0o644))
 
 	// An external .gitignore target that already carries the GTMS sentinel (so the earlier
 	// ensureGitignore step leaves it alone) but not the backup pattern.

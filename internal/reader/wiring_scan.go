@@ -6,13 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
-	"github.com/aitestmanagement/gtms-cli/internal/execution"
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 	"github.com/aitestmanagement/gtms-cli/internal/result"
+	"github.com/aitestmanagement/gtms-cli/internal/resulttime"
 	"github.com/aitestmanagement/gtms-cli/internal/wiring"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 )
 
 // CON-023 / ENH-145 / ENH-146:
@@ -41,11 +40,19 @@ func defaultWiringScan(projectRoot string) (map[string][]*wiring.WiringRecord, e
 // overlayHit captures the joined fields from the latest terminal result
 // contract for one (testcase, framework) pair.
 type overlayHit struct {
-	Status      string // "complete" | "error"
-	Result      string // "pass" | "fail" | "skipped" | "error" | ""
-	ExecutedAt  string
+	Status string // "complete" | "error"
+	Result string // "pass" | "fail" | "skipped" | "error" | ""
+	// ExecutedAt is the time the test RAN as displayed (ENH-254): the handoff's
+	// executed_at when present, else its completed (else created). It feeds
+	// last_executed_here and the EXECUTE-line timestamp.
+	ExecutedAt string
+	// RecordedAt is when GTMS recorded the result (the handoff's completed). It feeds
+	// last_recorded_here and the "loaded" marker, surfaced only when it differs from
+	// ExecutedAt (ENH-254 Decision 5).
+	RecordedAt  string
 	ExecutedBy  string
 	Environment string
+	Run         string // ENH-240: run label of this result
 	Notes       string
 	NotesSpill  string
 	Summary     string
@@ -61,9 +68,30 @@ type overlayHit struct {
 	// shared with the status/gaps/map overlays). Triage reads these; the
 	// status/gaps consumers ignore them.
 	Task         string // handoff task ID (rc.Task)
-	ArtefactHash string // handoff artefact-hash, verbatim (may be empty)
+	ArtefactHash string // handoff artefact-hash, or (ENH-263, --run) the execution record's artefact_hash; empty for a prime-path or pre-ENH-263 record
 	RawResult    string // rc.Result verbatim: pass|fail|skip|error (NOT reader-normalised)
 	RawCompleted string // rc.Completed verbatim (empty when the handoff omitted it)
+	// ResultReported is the ENH-263 Decision-9 marker from a --run execution record's
+	// result row: non-nil false means the run errored and reported no result, which
+	// gtms triage --run refuses. Nil for a handoff-derived hit and for a record with no
+	// marker (classified as before).
+	ResultReported *bool
+
+	// ENH-243: RunView marks a hit built by the --run reader from a committed
+	// execution record, rather than a .gtms/results handoff. A RunView hit carries
+	// only the fields a by-run view may show (Result, Summary, Run, Adapter and the
+	// two times); Status, git_*, ExecutedBy, Environment and Notes are deliberately
+	// left empty. buildPipelineEntry branches on it so the extra fields a handoff
+	// carries are never surfaced under --run (Owner Decision 7).
+	RunView bool
+
+	// ENH-265: EvidenceCopyRel is the project-relative, forward-slash path of the
+	// manual-result copy that belongs to this chosen execution record, derived from
+	// the record's own name (Decision 2). It is set only on a manual RunView hit; a
+	// handoff-derived overlay, or a non-manual framework, leaves it empty. The
+	// evidence reader reads only this copy, and only for the result being shown
+	// (Decision 9).
+	EvidenceCopyRel string
 }
 
 // overlayKey is the canonical map key for the join.
@@ -130,6 +158,57 @@ func refusalsFrom(scan *result.Scan) resultsRefusals {
 		r.handoffs = append(r.handoffs, ref.Err)
 	}
 	return r
+}
+
+// filterEntriesByRun returns the scan entries whose result contract carries the
+// given run (wantRun=="" selects results with no run name). It is the ENH-257
+// Decision 11 pre-filter: selecting "latest" over the filtered set yields the
+// latest result WITHIN one run, so a no-run triage note is never compared with a
+// named-run result and a named-run note is compared only with its own run.
+func filterEntriesByRun(entries []result.ScanEntry, wantRun string) []result.ScanEntry {
+	out := make([]result.ScanEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.RC == nil {
+			continue
+		}
+		if string(e.RC.Run) == wantRun {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// noRunOverlayForTC builds the latest NO-RUN result overlay for one test case
+// (ENH-257 Decision 11), plus the BUG-209 refusals from the same scan so the
+// caller keeps reporting them. It reuses the full ENH-146 join and the proven
+// manual claim on the run-filtered entry set, so selection matches the normal
+// overlay in every way except that named-run results are excluded.
+func noRunOverlayForTC(projectRoot, testCaseID string) (map[string]overlayHit, resultsRefusals, error) {
+	recs, err := wiring.FindAllForTC(projectRoot, testCaseID)
+	if err != nil {
+		return nil, resultsRefusals{}, err
+	}
+	wiringByTC := map[string][]*wiring.WiringRecord{}
+	if len(recs) > 0 {
+		wiringByTC[testCaseID] = recs
+	}
+	scan := result.OpenScan(projectRoot)
+	defer scan.Close()
+	filtered := filterEntriesByRun(scan.Entries, "")
+	out := scanWiringTerminalResultsFrom(filtered, wiringByTC)
+	out = mergeManualClaims(out, buildManualClaimsFrom(projectRoot, filtered, testCaseID))
+	return out, refusalsFrom(scan), nil
+}
+
+// noRunOverlay builds the project-wide latest NO-RUN result overlay for the bulk
+// triage list (ENH-257 Decision 11), plus the BUG-209 refusals from the same scan.
+func noRunOverlay(projectRoot string, wiringByTC map[string][]*wiring.WiringRecord) (map[string]overlayHit, resultsRefusals) {
+	scan := result.OpenScan(projectRoot)
+	defer scan.Close()
+	filtered := filterEntriesByRun(scan.Entries, "")
+	out := scanWiringTerminalResultsFrom(filtered, wiringByTC)
+	out = mergeManualClaims(out, buildManualClaimsFrom(projectRoot, filtered, ""))
+	return out, refusalsFrom(scan)
 }
 
 // scanTerminalResults walks .gtms/results/ and returns the latest
@@ -207,9 +286,8 @@ func scanWiringTerminalResultsFrom(scanEntries []result.ScanEntry, wiringByTC ma
 	}
 
 	type stamped struct {
-		stamp string
-		mtime int64 // UnixNano; tiebreaks equal Completed stamps.
-		hit   overlayHit
+		cand resulttime.Candidate // ENH-254: the shared-rule candidate for this result
+		hit  overlayHit
 	}
 	by := make(map[string]stamped)
 
@@ -235,11 +313,18 @@ func scanWiringTerminalResultsFrom(scanEntries []result.ScanEntry, wiringByTC ma
 			// the join precedence".
 			continue
 		}
-		stamp := rc.Completed
-		if stamp == "" {
-			stamp = rc.Created
+		// ENH-254: the time the test ran for display (executed_at when present, else
+		// completed, else created); the recorded time is completed. Selection uses the
+		// shared Candidate/More rule, compared as instants -- never text, never mtime.
+		timeRan := string(rc.ExecutedAt)
+		if timeRan == "" {
+			timeRan = rc.Completed
+			if timeRan == "" {
+				timeRan = rc.Created
+			}
 		}
-		mtime := e.MTime
+		isPass := rc.Status == "complete" && rc.Result == "pass"
+		cand := resulttime.NewCandidate(string(rc.ExecutedAt), rc.Completed, rc.Created, isPass, rc.Task)
 		key := overlayKey(rc.Target, framework)
 		readerResult := rc.Result
 		if readerResult == "skip" {
@@ -248,9 +333,11 @@ func scanWiringTerminalResultsFrom(scanEntries []result.ScanEntry, wiringByTC ma
 		hit := overlayHit{
 			Status:      rc.Status,
 			Result:      readerResult,
-			ExecutedAt:  stamp,
+			ExecutedAt:  timeRan,
+			RecordedAt:  rc.Completed,
 			ExecutedBy:  rc.ExecutedBy,
 			Environment: rc.Environment,
+			Run:         string(rc.Run), // ENH-240
 			Notes:       rc.Log,
 			NotesSpill:  rc.NotesSpill,
 			Summary:     rc.Summary,
@@ -270,8 +357,8 @@ func scanWiringTerminalResultsFrom(scanEntries []result.ScanEntry, wiringByTC ma
 			RawCompleted: rc.Completed,
 		}
 		prev, ok := by[key]
-		if !ok || stamp > prev.stamp || (stamp == prev.stamp && mtime > prev.mtime) {
-			by[key] = stamped{stamp: stamp, mtime: mtime, hit: hit}
+		if !ok || resulttime.More(cand, prev.cand) {
+			by[key] = stamped{cand: cand, hit: hit}
 		}
 	}
 
@@ -412,9 +499,8 @@ func mergeManualClaims(out, manual map[string]overlayHit) map[string]overlayHit 
 // wiring join's rule.
 func buildManualClaimsFrom(projectRoot string, scanEntries []result.ScanEntry, tcFilter string) map[string]overlayHit {
 	type stamped struct {
-		stamp string
-		mtime int64
-		hit   overlayHit
+		cand resulttime.Candidate
+		hit  overlayHit
 	}
 	by := make(map[string]stamped)
 
@@ -442,11 +528,15 @@ func buildManualClaimsFrom(projectRoot string, scanEntries []result.ScanEntry, t
 		if !manualArtefactProven(projectRoot, rc) {
 			continue
 		}
-		stamp := rc.Completed
-		if stamp == "" {
-			stamp = rc.Created
+		timeRan := string(rc.ExecutedAt)
+		if timeRan == "" {
+			timeRan = rc.Completed
+			if timeRan == "" {
+				timeRan = rc.Created
+			}
 		}
-		mtime := e.MTime
+		isPass := rc.Status == "complete" && rc.Result == "pass"
+		cand := resulttime.NewCandidate(string(rc.ExecutedAt), rc.Completed, rc.Created, isPass, rc.Task)
 		readerResult := rc.Result
 		if readerResult == "skip" {
 			readerResult = "skipped"
@@ -454,9 +544,12 @@ func buildManualClaimsFrom(projectRoot string, scanEntries []result.ScanEntry, t
 		hit := overlayHit{
 			Status:       rc.Status,
 			Result:       readerResult,
-			ExecutedAt:   stamp,
+			ExecutedAt:   timeRan,
+			RecordedAt:   rc.Completed,
 			Adapter:      rc.Adapter,
 			Artefact:     rc.Artefact,
+			Run:          string(rc.Run), // ENH-240 CODEX-005: carry run for the manual entry
+			Environment:  rc.Environment, // ENH-249 T1: carry environment for the manual/agent entry (plain view + folder/map JSON)
 			Task:         rc.Task,
 			ArtefactHash: rc.ArtefactHash,
 			RawResult:    rc.Result,
@@ -464,8 +557,8 @@ func buildManualClaimsFrom(projectRoot string, scanEntries []result.ScanEntry, t
 		}
 		key := overlayKey(rc.Target, "manual")
 		prev, ok := by[key]
-		if !ok || stamp > prev.stamp || (stamp == prev.stamp && mtime > prev.mtime) {
-			by[key] = stamped{stamp: stamp, mtime: mtime, hit: hit}
+		if !ok || resulttime.More(cand, prev.cand) {
+			by[key] = stamped{cand: cand, hit: hit}
 		}
 	}
 
@@ -574,6 +667,7 @@ type manualRecord struct {
 	TestCaseHash          string
 	Framework             string
 	Result                string // "pass" | "fail" | "skipped" | "" (primed but not run)
+	Run                   string // ENH-253: the live file's run label verbatim (unnormalised), for the unknown-state run-compatibility rule
 	DriftDetected         bool
 	DriftDetectedAt       string
 	TestCaseHashAtExecute string
@@ -608,6 +702,7 @@ func scanManualByTC(projectRoot string) map[string]*manualRecord {
 			TestCaseHash:          mr.TestCaseHash,
 			Framework:             "manual",
 			Result:                normaliseManualResult(mr.Result),
+			Run:                   mr.Run,
 			DriftDetected:         mr.DriftDetected,
 			DriftDetectedAt:       mr.DriftDetectedAt,
 			TestCaseHashAtExecute: mr.TestCaseHashAtExecute,
@@ -642,77 +737,28 @@ func scanManualByTC(projectRoot string) map[string]*manualRecord {
 //     wins. Never filesystem mtime.
 //   - Tie-break (B5): equal completed_at -> the greatest-lexical FILENAME wins
 //     (embeds the task id; machine-independent, unlike mtime).
-func manualExecutionLastRunAt(projectRoot, tcID, normalisedOutcome string) string {
-	if tcID == "" || normalisedOutcome == "" {
-		return ""
-	}
-	dir := layout.ExecutionDir(projectRoot)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-
-	var bestParsed time.Time
-	var bestName string // filename of the winning candidate (tie-break)
-	found := false
-
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".results.yaml") {
-			continue
-		}
-		rf, rErr := execution.Read(filepath.Join(dir, e.Name()))
-		if rErr != nil || rf == nil {
-			continue // B2: skip malformed, keep searching.
-		}
-		// Locate the row for this TC with a matching outcome and manual framework.
-		matched := false
-		for _, row := range rf.Results {
-			if row.TCID != tcID {
-				continue
-			}
-			// Framework may be declared file-level or per-row; accept either.
-			fw := row.Framework
-			if fw == "" {
-				fw = rf.Framework
-			}
-			if fw != "manual" {
-				continue
-			}
-			if normaliseManualResult(row.Outcome) != normalisedOutcome {
-				continue
-			}
-			matched = true
-			break
-		}
-		if !matched {
-			continue
-		}
-		// B2: completed_at must be present and RFC3339-parseable.
-		parsed, pErr := time.Parse(time.RFC3339, rf.CompletedAt)
-		if pErr != nil {
-			continue
-		}
-		// B3/B4 newest-wins; B5 filename tie-break on equal timestamps.
-		if !found ||
-			parsed.After(bestParsed) ||
-			(parsed.Equal(bestParsed) && e.Name() > bestName) {
-			bestParsed = parsed
-			bestName = e.Name()
-			found = true
-		}
-	}
-
-	if !found {
-		return ""
-	}
-	// Canonicalize to whole-second UTC "Z" so the lexical comparison in
-	// applyTaskStatus' recordSupersedes (entry.LastRunAt >= task.Created) is
-	// chronologically correct. A raw completed_at with a non-Z offset (e.g.
-	// "...T13:00:00+02:00") or fractional seconds would sort lexically wrong
-	// against the whole-second-Z task timestamps. bestParsed already holds the
-	// parsed instant; .UTC().Format(RFC3339) normalises the offset to Z and
-	// drops sub-second precision, matching task-creation's timestamp form.
-	return bestParsed.UTC().Format(time.RFC3339)
+//
+// ENH-240 CODEX (cycle-3 refix): it also returns the top-level run label of the winning
+// committed execution record. That record carries the EFFECTIVE run the execution was
+// filed under (Owner Decision 3 rows 1-4 and --reassign-run) -- so a result file with no
+// run executed with --run b reports b here, which the result FILE would not. It is
+// committed, so a fresh clone has it. "" when no matching record exists (show no run).
+//
+// ENH-254: the winner is now chosen by the shared latest-by-time-ran rule
+// (resulttime.More) over the committed records -- the time the test ran (a row's
+// executed_at when present, else its completed_at), then the recorded time, then the
+// non-pass-over-pass level (a no-op here since all candidates share one outcome), then the
+// greatest task ID. It also returns the winning row's executed_at (the time the test ran, ""
+// when none was supplied) so a loaded manual result can show both times and the "loaded"
+// marker (AC18). runAt stays the canonicalized recorded time (completed_at) so the
+// recordSupersedes chronology is unchanged.
+// BUG-253: the body now lives on the per-command index (primeRecordIndex.lastRunAt),
+// which reads only tcID's own records by file name instead of scanning the whole
+// execution folder. This standalone form builds a one-off index and keeps the direct
+// signature for the BUG-162 tests; folder and single-test-case views pass a shared
+// index to buildPipelineEntry, so the directory is listed once per command.
+func manualExecutionLastRunAt(projectRoot, tcID, normalisedOutcome string) (runAt, run, execAt, env string) {
+	return newPrimeRecordIndex(projectRoot).lastRunAt(tcID, normalisedOutcome)
 }
 
 type manualResultFM struct {
@@ -720,6 +766,11 @@ type manualResultFM struct {
 	TestCaseHash          string `yaml:"test_case_hash"`
 	Framework             string `yaml:"framework"`
 	Result                string `yaml:"result"`
+	// Run is the live manual result file's run label (ENH-253): used to decide
+	// whether an execution record under some run could be this file's record (the
+	// `unknown` state's run-compatibility rule, Decision 2). A file with no `run:`
+	// line is compatible with a record under any run or none.
+	Run                   string `yaml:"run"`
 	DriftDetected         bool   `yaml:"drift-detected"`
 	DriftDetectedAt       string `yaml:"drift-detected-at"`
 	TestCaseHashAtExecute string `yaml:"test_case_hash_at_execute"`
@@ -731,7 +782,7 @@ func parseManualResultFile(path string) (*manualResultFM, error) {
 		return nil, err
 	}
 	var fm manualResultFM
-	if err := yaml.Unmarshal(data, &fm); err != nil {
+	if err := yamldecode.Unmarshal(data, &fm); err != nil {
 		return nil, err
 	}
 	return &fm, nil
@@ -762,6 +813,14 @@ func buildPipelineEntry(
 	manual *manualRecord,
 	defaultFramework string,
 	strictFramework bool,
+	runMode bool,
+	// primeIdx is the optional per-command index of gtms/execution (ENH-170
+	// peer-review advisory): a multi-test-case view passes one so the directory is
+	// listed once per command, not once per test case. Omitted (or nil) on the
+	// single-test-case path, where applyRunKinds builds a one-off index; behaviour is
+	// identical either way. Variadic so the pre-existing 8-argument call sites (the
+	// runview review tests, run-mode callers that never consult it) compile unchanged.
+	primeIdx ...*primeRecordIndex,
 ) PipelineEntry {
 	entry := PipelineEntry{
 		TestCaseID:     tc.ID,
@@ -771,6 +830,22 @@ func buildPipelineEntry(
 		AutomateStatus: "none",
 		ExecuteStatus:  "none",
 		LastResult:     "none",
+	}
+
+	// BUG-253: the shared per-command index of gtms/execution (nil on the 8-argument
+	// callers). lookupLastRunAt reads only tc.ID's own records through it, so the
+	// execution folder is listed once per command and each record opened at most once
+	// across the (up to two) time/run joins and the ENH-170 match. When no index is
+	// supplied (never on the non-run path in production), it falls back to a one-off.
+	var idx *primeRecordIndex
+	if len(primeIdx) > 0 {
+		idx = primeIdx[0]
+	}
+	lookupLastRunAt := func(outcome string) (string, string, string, string) {
+		if idx != nil {
+			return idx.lastRunAt(tc.ID, outcome)
+		}
+		return manualExecutionLastRunAt(projectRoot, tc.ID, outcome)
 	}
 	// REV-273: carry the EXPLICITLY requested framework so applyTaskStatus can
 	// distinguish a manual view from an unmatched non-manual view. A request is
@@ -811,23 +886,7 @@ func buildPipelineEntry(
 			WiredAdapter:    w.Adapter, // ENH-191: wiring-derived provenance
 		}
 		if hit, ok := overlay[overlayKey(w.TestCase, w.Framework)]; ok {
-			fe.LastExecutedHere = hit.ExecutedAt
-			fe.LastStatusHere = hit.Status
-			if hit.Status == "complete" {
-				fe.LastResultHere = hit.Result
-			}
-			fe.GitCommit = hit.GitCommit
-			fe.GitBranch = hit.GitBranch
-			fe.GitDirty = hit.GitDirty
-			fe.Summary = hit.Summary
-			fe.LogExcerpt = hit.Notes
-			fe.ExecutedBy = hit.ExecutedBy
-			fe.Environment = hit.Environment
-			// ENH-191: last-run adapter from the overlay (only when a
-			// terminal result is joined).
-			if hit.Adapter != "" {
-				fe.LastRunAdapter = hit.Adapter
-			}
+			applyOverlayHitToFramework(&fe, hit)
 		}
 		frameworks = append(frameworks, fe)
 	}
@@ -842,6 +901,23 @@ func buildPipelineEntry(
 	// case that later graduates to automate must still surface.
 	entry.ManualReady = manual != nil
 
+	// ENH-243: under --run a manual result comes from the committed execution
+	// records, not the manual result file (Owner Decision 2). manualRunHit is that
+	// record's run overlay hit, when the run has a manual result for this TC. The
+	// automate/create state below still comes from the manual file (Owner Decision 7:
+	// create and automate state is unchanged by --run), while the result fields are
+	// taken from manualRunHit. When the file is gone (a fresh clone, or the tester
+	// deleted it) but the run has a manual record, entry.ManualReady is still set from
+	// that record so the manual result remains visible.
+	var manualRunHit *overlayHit
+	if runMode {
+		if h, ok := overlay[overlayKey(tc.ID, "manual")]; ok && h.RunView {
+			hit := h
+			manualRunHit = &hit
+			entry.ManualReady = true
+		}
+	}
+
 	// BUG-127 / BUG-206: model the manual result as a first-class
 	// FrameworkEntry so it is visible in --json and selectable via
 	// --framework manual (frameworks[] is otherwise built only from wiring
@@ -853,7 +929,11 @@ func buildPipelineEntry(
 	// still populate the text renderer for the manual-only case.
 	// DUP GUARD: a manual WIRING record (CON-023 Edge Case 1) already produced a
 	// Framework=="manual" entry via the wiringRecs loop above; do not add a second.
-	if manual != nil {
+	// ENH-243: under --run the entry is synthesized when the manual FILE exists
+	// (automate state) OR the run carries a manual record (manualRunHit, e.g. after
+	// the file was deleted). The result fields come from manualRunHit (Owner
+	// Decision 7); none means "not run".
+	if manual != nil || manualRunHit != nil {
 		hasManual := false
 		for _, fe := range entry.Frameworks {
 			if fe.Framework == "manual" {
@@ -863,16 +943,45 @@ func buildPipelineEntry(
 		}
 		if !hasManual {
 			me := FrameworkEntry{
-				Framework:       "manual",
-				Wired:           false, // synthesized result-file entry, not a wiring record
-				Artefact:        manual.ArtefactPath,
-				ArtefactPresent: true, // scanManualByTC parsed the file, so it exists
+				Framework: "manual",
+				Wired:     false, // synthesized result-file entry, not a wiring record
 			}
-			if manual.Result != "" {
+			if manual != nil {
+				me.Artefact = manual.ArtefactPath
+				me.ArtefactPresent = true // scanManualByTC parsed the file, so it exists
+			}
+			if runMode {
+				// Result fields from the run record only (Owner Decision 7); applyOverlay
+				// HitToFramework on a RunView hit leaves out status/git/env/log. No hit ->
+				// not run (no result fields).
+				if manualRunHit != nil {
+					applyOverlayHitToFramework(&me, *manualRunHit)
+				}
+			} else if manual.Result != "" {
 				me.LastResultHere = manual.Result
 				me.LastStatusHere = "complete"
 				if manual.Result == "skipped" {
 					me.LastStatusHere = "skipped"
+				}
+				// ENH-240 (cycle-3 refix): the manual entry's run comes from the COMMITTED
+				// execution record (the effective run the execution was filed under, Owner
+				// Decision 3 rows 1-4 / --reassign-run) -- not the result file, which stays
+				// unnamed in row 4. Only set when there is a finished result. map/gaps strip
+				// it. A primed-but-not-executed file (manual.Result=="") shows no run.
+				lastRunAt, run, execAt, env := lookupLastRunAt(manual.Result)
+				if run != "" {
+					me.Run = run
+				}
+				// ENH-249 T1: the environment the execution was filed under, from the same
+				// committed record, so the plain single test case view (screen + --json) and
+				// the folder/map JSON carry it for a manual/agent result (Decision 9 / AC17a).
+				me.Environment = env
+				// ENH-254 (AC18): a loaded manual result (its committed record carries an
+				// executed_at that differs from completed_at) shows both times; a live or
+				// equal-time manual result gains neither key, exactly as before.
+				if execAt != "" && execAt != lastRunAt {
+					me.LastExecutedHere = execAt
+					me.LastRecordedHere = lastRunAt
 				}
 			}
 			entry.Frameworks = append(entry.Frameworks, me)
@@ -885,10 +994,30 @@ func buildPipelineEntry(
 	// formatter and downstream consumers don't see "none". Mirrors what the
 	// pre-cutover deriveAutomateStatus / deriveExecuteResult returned for
 	// framework=manual records. (ManualReady is set above, regardless of wiring.)
-	if !entry.Wired && manual != nil {
+	// ENH-243: automate carrier (AutomateStatus=manual, Framework=manual) comes from
+	// the file (or the run record when the file is gone); the result carriers come
+	// from the run record under --run, else the manual file (Owner Decisions 2 and 7).
+	// The row-level manual carriers for an unwired manual-only test case are populated
+	// UNCONDITIONALLY of any --framework filter, so gtms map --json keeps this test case's
+	// last_result / execute_status / automate_status under every filter (ENH-275 Decision
+	// 11). The filter does not blank these carriers; it only sets entry.FilteredOut
+	// (reconcileRunKindFilter), which makes the screen show a dash and the folder summary
+	// skip the row while --json still reads the carriers.
+	if !entry.Wired && (manual != nil || manualRunHit != nil) {
 		entry.AutomateStatus = "manual"
 		entry.Framework = "manual"
-		if manual.Result != "" {
+		if runMode {
+			if manualRunHit != nil {
+				entry.LastResult = legacyResultLabel(*manualRunHit)
+				entry.ExecuteStatus = legacyExecuteStatus(*manualRunHit)
+				entry.Run = manualRunHit.Run
+				entry.LastRunAt = manualRunHit.ExecutedAt
+				if manualRunHit.RecordedAt != "" && manualRunHit.RecordedAt != manualRunHit.ExecutedAt {
+					entry.LastRecordedHere = manualRunHit.RecordedAt
+				}
+			}
+			// else: no run result -> LastResult stays "none" (rendered as "not run").
+		} else if manual.Result != "" {
 			entry.LastResult = manual.Result
 			if manual.Result == "skipped" {
 				entry.ExecuteStatus = "skipped"
@@ -897,7 +1026,18 @@ func buildPipelineEntry(
 			}
 			// BUG-162 Symptom B: recover the committed execution timestamp so
 			// applyTaskStatus' recordSupersedes can fire on the manual path.
-			entry.LastRunAt = manualExecutionLastRunAt(projectRoot, tc.ID, manual.Result)
+			// ENH-240 (cycle-3 refix): the same committed record carries the effective run
+			// (AC10a); from the execution record, not the result file (Decision 3 row 4).
+			lastRunAt, run, execAt, _ := lookupLastRunAt(manual.Result)
+			entry.LastRunAt = lastRunAt
+			entry.Run = run
+			// ENH-254: the detail EXECUTE line shows the time the test ran + a "loaded"
+			// marker for a loaded manual result; LastRunAt becomes the time ran and
+			// LastRecordedHere the recorded time, only when they differ.
+			if execAt != "" && execAt != lastRunAt {
+				entry.LastRunAt = execAt
+				entry.LastRecordedHere = lastRunAt
+			}
 		}
 	}
 
@@ -906,7 +1046,11 @@ func buildPipelineEntry(
 	// selected_framework: "manual". Mirrors the wired `--framework manual` path
 	// below (which is gated on entry.Wired). Default and non-manual strict views
 	// keep selected_framework null; the manual result is never auto-selected.
-	if !entry.Wired && manual != nil && strictFramework && defaultFramework == "manual" {
+	// ENH-243 (CODEX-003): under --run the manual file may be gone; a manual run
+	// record (manualRunHit) also makes the manual framework selectable.
+	// ENH-275: both run-kind filters (manual and agent) provisionally select the prime-path
+	// manual entry; reconcileRunKindFilter clears it again when the kind does not match.
+	if !entry.Wired && (manual != nil || manualRunHit != nil) && strictFramework && isRunKindFilter(defaultFramework) {
 		entry.SelectedFramework = "manual"
 	}
 
@@ -934,6 +1078,12 @@ func buildPipelineEntry(
 				// timestamp on the EXECUTE detail line and an RFC3339 leak in
 				// the overview LAST RESULT cell.
 				entry.LastRunAt = hit.ExecutedAt
+				// ENH-254: carry the recorded time for the EXECUTE-line "loaded" marker,
+				// only when it differs from the time the test ran.
+				if hit.RecordedAt != "" && hit.RecordedAt != hit.ExecutedAt {
+					entry.LastRecordedHere = hit.RecordedAt
+				}
+				entry.Run = hit.Run // ENH-240: run label of the displayed result
 				entry.ExecuteStatus = legacyExecuteStatus(hit)
 			}
 			entry.Stale = pickedClass.StaleTestcaseHash || pickedClass.StaleArtefactHash
@@ -948,11 +1098,33 @@ func buildPipelineEntry(
 	// wiring-derived selection wins and must not be overwritten with result-file
 	// values. Placed before the drift block below so its
 	// `SelectedFramework == "manual"` gate fires and manual drift surfaces here.
-	if entry.Wired && strictFramework && defaultFramework == "manual" && manual != nil && entry.SelectedFramework != "manual" {
+	// ENH-243 (CODEX-003): under --run the manual file may be gone; a manual run
+	// record (manualRunHit) makes the manual framework selectable on a wired TC too,
+	// and supplies the result fields (Owner Decisions 2 and 7).
+	if entry.Wired && strictFramework && isRunKindFilter(defaultFramework) && (manual != nil || manualRunHit != nil) && entry.SelectedFramework != "manual" {
 		entry.SelectedFramework = "manual"
 		entry.Framework = "manual"
 		entry.AutomateStatus = "manual"
-		if manual.Result != "" {
+		if runMode {
+			if manualRunHit != nil {
+				entry.LastResult = legacyResultLabel(*manualRunHit)
+				entry.ExecuteStatus = legacyExecuteStatus(*manualRunHit)
+				entry.Run = manualRunHit.Run
+				entry.LastRunAt = manualRunHit.ExecutedAt
+				if manualRunHit.RecordedAt != "" && manualRunHit.RecordedAt != manualRunHit.ExecutedAt {
+					entry.LastRecordedHere = manualRunHit.RecordedAt
+				}
+			}
+			// else: not run -> LastResult stays as set (none/complete from picker); but
+			// since we just selected manual, reset the result carriers to "not run".
+			if manualRunHit == nil {
+				entry.LastResult = "none"
+				entry.ExecuteStatus = "none"
+				entry.Run = ""
+				entry.LastRunAt = ""
+				entry.LastRecordedHere = ""
+			}
+		} else if manual.Result != "" {
 			entry.LastResult = manual.Result
 			if manual.Result == "skipped" {
 				entry.ExecuteStatus = "skipped"
@@ -961,17 +1133,54 @@ func buildPipelineEntry(
 			}
 			// BUG-162 Symptom B: same execution-timestamp join on the BUG-127
 			// wired-plus-`--framework manual` selection path. BUG-127 stays closed.
-			entry.LastRunAt = manualExecutionLastRunAt(projectRoot, tc.ID, manual.Result)
+			// ENH-240 (cycle-3 refix): run from the committed execution record (the
+			// override previously never set it).
+			lastRunAt, run, execAt, _ := lookupLastRunAt(manual.Result)
+			entry.LastRunAt = lastRunAt
+			entry.Run = run
+			if execAt != "" && execAt != lastRunAt {
+				entry.LastRunAt = execAt
+				entry.LastRecordedHere = lastRunAt
+			}
 		}
 	}
 
-	// Manual-coverage sub-state (ENH-134) — derived from manual result file.
+	// Manual-coverage sub-state. ENH-253 (Decision 2): the plain view now reports the
+	// four-valued recording state (prepared/filled/recorded/unknown), worked out from
+	// the content match (BUG-258) over the shared per-command index. The by-run views
+	// are unchanged and carry no state (Decision 7), so runMode keeps the ENH-134
+	// prepared/recorded carrier derived straight from the file.
 	if manual != nil {
-		switch manual.Result {
-		case "":
-			entry.ManualCoverage = "prepared"
-		default:
-			entry.ManualCoverage = "recorded"
+		// state is the ENH-253 four-valued recording state in the plain view, and ""
+		// in the by-run view (Decision 7). It gates the ENH-252 later-edit drift mark
+		// in the drift block below.
+		var state string
+		if runMode {
+			switch manual.Result {
+			case "":
+				entry.ManualCoverage = ManualStatePrepared
+			default:
+				entry.ManualCoverage = ManualStateRecorded
+			}
+		} else {
+			state = manualResultState(projectRoot, tc.ID, manual, idx)
+			entry.ManualCoverage = state
+			for i := range entry.Frameworks {
+				if entry.Frameworks[i].Framework == "manual" {
+					entry.Frameworks[i].ManualResultState = state
+				}
+			}
+			// The screen mark shows only for a prime-path result the row SHOWS (the
+			// same gate [drift] uses below). The CLI additionally suppresses it on a
+			// filtered-out row (which shows a dash). JSON always carries the state.
+			if (state == ManualStateFilled || state == ManualStateUnknown) &&
+				(!entry.Wired || entry.SelectedFramework == "manual") {
+				if state == ManualStateFilled {
+					entry.ManualStateMark = "not recorded"
+				} else {
+					entry.ManualStateMark = "recording not known"
+				}
+			}
 		}
 		// Drift diagnostics surface from the manual file ONLY when the
 		// picker selected manual (or the TC is manual-only). When a
@@ -983,6 +1192,23 @@ func buildPipelineEntry(
 			entry.DriftDetected = manual.DriftDetected
 			entry.DriftDetectedAt = manual.DriftDetectedAt
 			entry.TestCaseHashAtExecute = manual.TestCaseHashAtExecute
+			// ENH-252: a recorded prime-path result whose spec was edited AFTER it was
+			// recorded carries the same drift mark, with no time and no second hash --
+			// none were recorded, and GTMS does not invent them from the read time
+			// (Decision 4). The execute-time read above already covers a spec edited
+			// BEFORE recording and keeps its stamped time/hash, so this fires only when
+			// the file holds no execute-time drift (!entry.DriftDetected). It is a plain-
+			// view mark only (!runMode -> state is empty in the by-run view, Decision 7)
+			// and only for a result GTMS knows was recorded with a comparable hash.
+			if !runMode && !entry.DriftDetected && state == ManualStateRecorded &&
+				specChangedSinceRecorded(tc.SourceFile, manual.TestCaseHash) {
+				entry.DriftDetected = true
+				// REV-399: record the cause so the CLI words this line as a later spec
+				// edit. An execute-time drift that happens to carry no drift-detected-at
+				// never reaches here (it is gated out by !entry.DriftDetected), so its
+				// line keeps the existing "unknown" wording.
+				entry.SpecChangedSinceRecorded = true
+			}
 		}
 	}
 
@@ -991,7 +1217,155 @@ func buildPipelineEntry(
 		entry.AvailableFrameworks = names
 	}
 
+	// ENH-170: work out how each result was run (run_kind), the recording adapter
+	// and the name, and the entry-level label/kind the renderers read. One call, one
+	// rule, for status / map / detail and their --json (Decision 21). The shared index
+	// (BUG-253, resolved at the top of this function) lists gtms/execution once per
+	// command and caches each opened record; nil on the 8-argument callers.
+	applyRunKinds(projectRoot, tc.ID, &entry, manual, runMode, idx)
+
+	// ENH-275: decide whether an explicit --framework filter selects this row, and mark it
+	// FilteredOut when it does not. applyRunKinds has set every frameworks[] entry's RunKind,
+	// so this reads the manual entry's kind for a run-kind filter. It never blanks the legacy
+	// carriers (map --json keeps them, Decision 11) and never touches frameworks[]; it only
+	// sets FilteredOut (screen dash + folder-count skip) and clears SelectedFramework so
+	// status --json reports null. The in-flight-task case is finalised in applyTaskStatus,
+	// which runs after this on the plain path.
+	reconcileRunKindFilter(&entry, strictFramework)
+
+	// BUG-245: work out which linked (wired) frameworks in scope have a missing test
+	// file, so the status/map rows and the card can show the "[missing file]" mark.
+	computeMissingFiles(&entry, strictFramework)
+
 	return entry
+}
+
+// computeMissingFiles fills entry.MissingFiles / entry.NameMissingFiles (BUG-245):
+// the linked (Wired) frameworks in scope whose artefact file is missing on disk, and
+// whether the mark must name them. Scope follows the --framework filter (Decision 2):
+// with an explicit --framework <fw> only that framework is in scope; otherwise every
+// linked framework of the test case is. The synthesized manual/prime entry (Wired:false)
+// is never counted -- it has no link record, so a prime-path manual/agent result never
+// gets the mark even when its result file is gone (AC11). frameworks[] is already sorted
+// by name, so MissingFiles is in name order.
+//
+// It does NOT gate on FilteredOut (CLAUDE-001 / REV-405): applyTaskStatus runs AFTER
+// buildPipelineEntry and can clear FilteredOut back to false (under --framework manual
+// with an active or errored-with-no-result Mode-3 execute task; status.go FilteredOut
+// flip), so an early FilteredOut return here would drop the mark on an old-shape `manual`
+// link record whose file is missing -- a row that is in fact shown. Hiding the mark on a
+// genuinely filtered row (Decision 2) is the renderers' job: the status table appends it
+// only on a non-filtered row, the map EXECUTE cell only when !FilteredOut, and the card
+// only when it prints the Automation: line (which a filtered detail does not). The
+// carriers are json:"-" and gaps does not read them, so filling them on a filtered row
+// leaks nothing into --json or gaps (AC12).
+func computeMissingFiles(entry *PipelineEntry, strictFramework bool) {
+	// A run-kind filter (agent/manual) and a script-framework name both reach here as a
+	// strict request; RequestedFramework is set only under strictFramework. Under such a
+	// request the scope is that one framework name (a wired framework literally named
+	// "manual" -- the old-shape link record of Decision 2 -- is in scope under
+	// --framework manual, which is the only way the mark fires under a run-kind filter).
+	strict := strictFramework && entry.RequestedFramework != ""
+	wiredCount := 0
+	var missing []MissingArtefactFramework
+	for _, fe := range entry.Frameworks {
+		if !fe.Wired {
+			continue // synthesized manual/prime entry: no link record
+		}
+		wiredCount++
+		if strict && fe.Framework != entry.RequestedFramework {
+			continue // out of scope under an explicit --framework filter
+		}
+		if !fe.ArtefactPresent {
+			missing = append(missing, MissingArtefactFramework{
+				Framework: fe.Framework,
+				Artefact:  fe.Artefact,
+			})
+		}
+	}
+	entry.MissingFiles = missing
+	// Decision 3: list the framework names only when the test case is linked to two or
+	// more frameworks AND no explicit --framework was given.
+	entry.NameMissingFiles = wiredCount >= 2 && !strict
+}
+
+// reconcileRunKindFilter sets entry.FilteredOut for an explicit --framework filter that does
+// not select the row. It acts only under a strict filter (RequestedFramework non-empty); the
+// default view leaves every row selected. For a run-kind filter (agent/manual) a prime-path
+// result is selected by kind (the shared predicate); for a script framework's name the row is
+// selected only when the picker chose that framework (SelectedFramework == the name). A row
+// that is not selected is marked FilteredOut and its SelectedFramework is cleared, but the
+// legacy carriers are left in place so gtms map --json keeps the test case's short result
+// fields (Decision 11).
+func reconcileRunKindFilter(entry *PipelineEntry, strictFramework bool) {
+	if !strictFramework || entry.RequestedFramework == "" {
+		return
+	}
+	req := entry.RequestedFramework
+	selected := false
+	if isRunKindFilter(req) {
+		for _, fe := range entry.Frameworks {
+			if fe.Framework == "manual" {
+				selected = manualSelectedByFilter(req, fe.RunKind)
+				break
+			}
+		}
+	} else {
+		// A script framework's name selects the row only when the picker chose it.
+		selected = entry.SelectedFramework == req
+	}
+	if selected {
+		return
+	}
+	entry.FilteredOut = true
+	entry.SelectedFramework = "" // status --json reports selected_framework: null
+}
+
+// applyOverlayHitToFramework copies the joined overlay fields onto a
+// FrameworkEntry. A RunView hit (ENH-243) carries only the by-run fields Owner
+// Decision 7 allows -- the result, summary, run, adapter and the two times -- so
+// the status, git, executed-by, environment and log fields are deliberately
+// left empty and never surface under --run. A normal (terminal-handoff) hit
+// keeps every field, exactly as before.
+func applyOverlayHitToFramework(fe *FrameworkEntry, hit overlayHit) {
+	fe.LastExecutedHere = hit.ExecutedAt
+	// ENH-254: surface the recorded time only when it differs from the time the
+	// test ran (a loaded result); a live run leaves it empty.
+	if hit.RecordedAt != "" && hit.RecordedAt != hit.ExecutedAt {
+		fe.LastRecordedHere = hit.RecordedAt
+	}
+	fe.Summary = hit.Summary
+	fe.Run = hit.Run // ENH-240
+	// ENH-191: last-run adapter from the overlay.
+	if hit.Adapter != "" {
+		fe.LastRunAdapter = hit.Adapter
+	}
+
+	if hit.RunView {
+		// ENH-243 Owner Decision 7: the execution record has no status column, and a
+		// by-run entry carries no last_status_here. The result is the record's outcome
+		// directly (skip already normalised to skipped by the run reader).
+		fe.LastResultHere = hit.Result
+		// ENH-170: executed_by is a field a by-run result may carry (Decision 12). It
+		// comes from the committed execution record (ENH-274). buildPipelineEntry
+		// clears it again for an unknown-kind manual record (AC7j).
+		fe.ExecutedBy = hit.ExecutedBy
+		// ENH-249 Decision 9 / AC17a: a by-run entry carries the environment from the
+		// committed record, the same key the plain view sets below from the handoff.
+		fe.Environment = hit.Environment
+		return
+	}
+
+	fe.LastStatusHere = hit.Status
+	if hit.Status == "complete" {
+		fe.LastResultHere = hit.Result
+	}
+	fe.GitCommit = hit.GitCommit
+	fe.GitBranch = hit.GitBranch
+	fe.GitDirty = hit.GitDirty
+	fe.LogExcerpt = hit.Notes
+	fe.ExecutedBy = hit.ExecutedBy
+	fe.Environment = hit.Environment
 }
 
 // legacyResultLabel maps an overlayHit to the legacy LastResult

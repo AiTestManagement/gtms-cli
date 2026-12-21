@@ -1,0 +1,71 @@
+project:
+  name: "{name}"
+  repo: "{repo}"
+
+guidance: true
+
+# Script-drift policy for wired automated execution (ENH-231). Relaxed by
+# default: `gtms execute` auto-accepts a changed automation script (the script
+# hash drifting on its own) and runs it, with no `gtms link --refresh` step.
+# Uncomment the block below to require an explicit refresh after each script
+# edit instead. It applies to wired automated execution only and has no effect
+# on manual execution.
+#execute:
+#  on-script-change: refuse
+
+adapters:
+  create:
+    manual-create-script:                          # add as default to start using script
+      mode: sync
+      script: gtms/adapters/manual-create-script.sh
+    agent-create-script:                           # add as default to start using script
+      mode: sync
+      script: gtms/adapters/agent-create-script.sh
+  prime:
+    manual-prime-script:                           # add as default to start using script
+      mode: sync
+      script: gtms/adapters/manual-prime-script.sh
+      framework: manual
+    agent-prime-script:                            # add as default to start using script
+      mode: sync
+      script: gtms/adapters/agent-prime-script.sh
+      framework: manual
+  automate:
+    manual-automate:                               # manual framework has no automation; `gtms automate` returns the prime/execute hint
+      mode: sync
+      framework: manual
+  execute:
+    manual-execute-script:                         # add as default to start using script
+      mode: sync
+      script: gtms/adapters/manual-execute-script.sh
+      framework: manual
+    agent-execute-script:                          # add as default to start using script
+      mode: sync
+      script: gtms/adapters/agent-execute-script.sh
+      framework: manual
+
+# Switch role: change each value to its agent-* equivalent.
+# Switch tier: change each value to its *-script equivalent.
+# Examples:
+#   create: agent-create            (switch role only)
+#   create: manual-create-script    (switch tier only)
+#   create: agent-create-script     (switch both)
+#   automate: agent-automate        (switch role; framework stays manual until you add a runner)
+defaults:
+  create: manual-create              # built-in
+  prime: manual-prime                # built-in
+  automate: manual-automate          # built-in (manual framework -- returns the prime/execute hint)
+  execute: manual-execute            # built-in (see Execute path note below)
+
+# Triage classification values (ENH-200 / CON-040). Keys must match
+# ^[a-z][a-z0-9-]*$; labels are optional friendly text. These are the built-in
+# defaults; edit or replace them to fit your project. Removing the whole triage
+# block also falls back to these defaults.
+triage:
+  values:
+    app-wrong: ""
+    test-wrong: Test definition problem
+    automation-wrong: Automation implementation problem
+    environment: Environment failure
+    intermittent: Intermittent or order-dependent failure
+    blocked: ""

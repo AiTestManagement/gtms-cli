@@ -70,7 +70,7 @@ func TestREV184_FolderTriageList_PerIDUnprovable_DiagnosedNotDropped(t *testing.
 	root := outOfScopeUnprovableTwin(t)
 	putTriageRecord(t, root, "tc-abc12345", "bats", "environment", "fail", "")
 
-	views, diags, err := ListTriageWithDiagnostics(root, folderScope(root, "a"), "", false)
+	views, diags, err := ListTriageWithDiagnostics(root, folderScope(root, "a"), "", false, TriageRunFilter{})
 	require.NoError(t, err)
 	assert.Empty(t, views, "a record whose ID is Unprovable per-id cannot be attributed and is left out")
 	assert.True(t, diags.Affected(), "the left-out identity must be diagnosed, not rendered as absence")
@@ -87,7 +87,7 @@ func TestREV184_FolderTriageList_InScopeUnprovableNamedOnce(t *testing.T) {
 	writeFile(t, root, "gtms/test/cases/a/tc-abc12345-copy.md", "---\ntitle: stray\n---\nbody\n")
 	putTriageRecord(t, root, "tc-abc12345", "bats", "environment", "fail", "")
 
-	_, diags, err := ListTriageWithDiagnostics(root, folderScope(root, "a"), "", false)
+	_, diags, err := ListTriageWithDiagnostics(root, folderScope(root, "a"), "", false, TriageRunFilter{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, diags.count(), "one affected file, one diagnostic")
 }

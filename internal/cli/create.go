@@ -233,12 +233,16 @@ const maxTitleLen = 72
 // formatCreateOutput prints the result of a create command.
 // ENH-120: headline surfaces artefacts (TC IDs), not internal task filenames.
 func formatCreateOutput(res *adapter.InvokeResult, projectRoot string) {
+	// BUG-252: the "Next:" hint follows the create adapter that ran (agent-create(-script)
+	// points at agent-prime; others at the person's prime and say "stamp"). A user-edited
+	// create block is still printed verbatim. The hint is printed after a failed create too.
+	nextBody := createNextBody(projectRoot, res.Adapter)
 	if res.Status == "error" {
 		output.Errorf(
 			fmt.Sprintf("Task failed: %s", res.Filename),
 			res.Summary,
 		)
-		printCommandGuidance("create", whatHappenedCreate(res))
+		printCommandGuidanceNext("create", whatHappenedCreate(res), nextBody)
 		return
 	}
 
@@ -269,7 +273,7 @@ func formatCreateOutput(res *adapter.InvokeResult, projectRoot string) {
 		output.Warnf(w)
 	}
 
-	printCommandGuidance("create", whatHappenedCreate(res))
+	printCommandGuidanceNext("create", whatHappenedCreate(res), nextBody)
 }
 
 // tcInfo holds a test case ID and title extracted from frontmatter.

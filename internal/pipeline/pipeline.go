@@ -253,6 +253,7 @@ func UpdateExecutionResult(projectRoot string, tf *task.TaskFile, rc *result.Res
 		TaskID:        tf.ID,
 		Framework:     tf.Framework,
 		Adapter:       rc.Adapter,
+		Run:           tf.Run, // ENH-240
 		StartedAt:     tf.Created,
 		CompletedAt:   completedAt,
 		Artefact:      rc.Artefact,

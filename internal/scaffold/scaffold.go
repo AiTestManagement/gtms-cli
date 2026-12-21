@@ -12,6 +12,7 @@ import (
 
 	"github.com/aitestmanagement/gtms-cli/internal/config"
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 	"gopkg.in/yaml.v3"
 )
 
@@ -34,6 +35,24 @@ type Options struct {
 	Repo        string // repository path (e.g. "org/repo")
 	Preset      string // adapter preset: "minimal", "claude", "github"
 	Force       bool   // overwrite existing gtms.config if present
+
+	// ENH-238 merge inputs. NameOverride/RepoOverride are non-nil only when the
+	// user passed --name/--repo (OD8). GuidanceSet is non-nil when the user passed
+	// --guidance-off/--guidance-on (OD13). DeferConfig makes Init skip all config
+	// read/plan/write/backup work (used when a following DemoSeed performs the
+	// single config write on a --demo route), while still running the A1 config
+	// validation so a broken config still refuses before any mutation.
+	NameOverride *string
+	RepoOverride *string
+	GuidanceSet  *bool
+	DeferConfig  bool
+
+	// ENH-237. Preset is the resolved project preset on a force route (recorded,
+	// detected or passed); it scopes the OD7/OD8 per-preset catalogue and the notes.
+	// WriteBackPreset records project.preset on this run (OD2) when the project lacks
+	// the field. PresetSource (presetSource*) drives the OD12 output source line.
+	WriteBackPreset bool
+	PresetSource    string
 }
 
 // Result describes what Init created.
@@ -50,6 +69,22 @@ type Result struct {
 	GitignoreAction GitignoreAction // what happened to .gitignore (S7/S8/S9)
 	ConfigBackup    string          // BUG-203: project-relative name of the gtms.config backup --force took before rewriting (empty if none)
 	Parent          string          // BUG-207: the active GTMS parent folder scaffolded into ("gtms" for default layout, e.g. "testing" when renamed)
+
+	// ENH-238 merge reporting (OD17). Populated when a route writes an existing
+	// gtms.config via the text-splice merge. ConfigChanged distinguishes an
+	// existing config that was merged (Updated block) from a fresh config
+	// (Created block); ConfigCreatedFresh marks the fresh-write routes.
+	ConfigChanged      bool     // the existing gtms.config was modified by the merge
+	ConfigCreatedFresh bool     // gtms.config was written whole on a fresh route
+	ConfigAddedKeys    []string // added key paths, e.g. "adapters.execute.demo-sh"
+	ConfigStaleNotes   []string // OD7 stale-default key paths, e.g. "defaults.create"
+	ConfigOverrides    []string // OD8 override report lines, e.g. "project.name -> other"
+	ConfigRemapped     []string // OD16 remapped key paths
+	ConfigDemoSeeded   bool     // decision 29: demo_seeded changed to true (reported as a changed value)
+	ConfigCompanion    string   // OD9/decision-23: the gtms.config.gtms-new[.N] companion written (empty if none)
+	// BUG-229 AC10: true when THIS run wrote the companion; false when an identical one
+	// was already on disk (BUG-227 OD1). Only meaningful when ConfigCompanion != "".
+	ConfigCompanionWritten bool
 }
 
 // Init scaffolds a GTMS project in the given directory.
@@ -81,10 +116,67 @@ func Init(opts Options) (*Result, error) {
 	// BUG-207 Owner Decision 3: resolve the active GTMS parent folder BEFORE any
 	// mutation. In a project whose GTMS folder was renamed (ENH-098), this is the
 	// renamed folder; invalid or unsafe states refuse here, before any directory,
-	// sentinel, config backup/rewrite or .gitignore change happens.
+	// sentinel, config backup/rewrite or .gitignore change happens. This discovery
+	// gate runs before the ENH-238 config validation so a broken layout is refused
+	// with its own error even when the config is also invalid (tc-f909c8e6).
 	parent, err := resolveActiveParent(opts)
 	if err != nil {
 		return nil, err
+	}
+
+	// ENH-238 A1 + OD2: after the discovery gate but before ANY mutation, read and
+	// validate an existing gtms.config under --force. A config that does not parse
+	// or fails validation is refused with the rename hint; nothing in the project
+	// is changed. This runs even when DeferConfig is set (a --demo precursor), so a
+	// broken config refuses before Init creates directories.
+	var userConfigBytes []byte
+	if configPreExisted && opts.Force {
+		var rerr error
+		userConfigBytes, rerr = os.ReadFile(configPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("reading gtms.config: %w", rerr)
+		}
+		if _, verr := config.LoadFromBytes(userConfigBytes); verr != nil {
+			return nil, configRefusalError(verr)
+		}
+	}
+
+	// ENH-238: plan the config merge for an existing-config --force route now,
+	// before any mutation (A1). The plan is applied later at the config-write
+	// step. Skipped when DeferConfig is set (a following DemoSeed does the single
+	// config write) or on a fresh route (no existing config to merge).
+	var cfgMergePlan *mergePlan
+	if configPreExisted && opts.Force && !opts.DeferConfig {
+		shippedNode, curDefaults, perr := shippedConfigNodeForPreset(opts.Name, opts.Repo, opts.Preset, parent)
+		if perr != nil {
+			return nil, perr
+		}
+		presetWriteBack := ""
+		if opts.WriteBackPreset {
+			presetWriteBack = opts.Preset
+		}
+		p, merr := planConfigMerge(userConfigBytes, mergeFlags{
+			shippedNode:     shippedNode,
+			nameOverride:    opts.NameOverride,
+			repoOverride:    opts.RepoOverride,
+			guidanceSet:     opts.GuidanceSet,
+			activeParent:    parent,
+			currentDefaults: curDefaults,
+			forceRoute:      true,
+			preset:          opts.Preset,
+			presetWriteBack: presetWriteBack,
+		})
+		if merr != nil {
+			return nil, merr
+		}
+		// REV-303/CODEX-002: if the merge will write a companion, run the Owner Decision 1
+		// companion scan READ-ONLY now, before Init creates directories / the sentinel /
+		// .gitignore / assets, so an unreadable regular gtms.config.gtms-new stops the run
+		// with nothing written (the authoritative scan still runs at apply time).
+		if cErr := precheckCompanionResolvable(opts.ProjectRoot, p); cErr != nil {
+			return nil, cErr
+		}
+		cfgMergePlan = &p
 	}
 
 	result := &Result{Parent: parent}
@@ -150,34 +242,38 @@ func Init(opts Options) (*Result, error) {
 	}
 	result.GitignoreAction = giAction
 
-	// BUG-203 Owner Decision 1: before --force rewrites an existing gtms.config, save
-	// the user's copy to a backup that never clobbers an earlier one, and name it in the
-	// output. The refresh route for a v0.3.x project is gtms init --force, which rewrites
-	// gtms.config (that is the flag's main purpose); without this the user's config
-	// customisations would be lost with no recovery.
-	if opts.Force && configPreExisted {
-		// REV-209 R3-CODEX-002: ensure the backup pattern is ignored before writing a
-		// backup, even in an existing project whose .gitignore already carries the GTMS
-		// sentinel (ensureGitignore leaves such a file untouched for ENH-108 idempotency).
-		if err := ensureGitignoreHasConfigBak(opts.ProjectRoot); err != nil {
-			return nil, fmt.Errorf("updating .gitignore for config backup: %w", err)
+	// ENH-238: write gtms.config.
+	//   - DeferConfig: a following DemoSeed performs the single config write for a
+	//     --demo route; Init touches no config here.
+	//   - existing-config --force route: apply the planned merge (change-only named
+	//     backup, atomic perm-preserving write, companion fallback) -- OD1-OD17.
+	//   - fresh route: write the shipped preset text whole, folding in the guidance
+	//     flag in the SAME write (OD13), and list gtms.config under Created:.
+	result.ConfigPath = filepath.Join(opts.ProjectRoot, "gtms.config")
+	switch {
+	case opts.DeferConfig:
+		// no-op: DemoSeed writes the config in one pass
+	case cfgMergePlan != nil:
+		// --force --preset route: Init's ensureGitignoreForParent above already
+		// emitted the one unsafe-.gitignore warning, so the backup path must not
+		// warn again (warnUnsafeGitignore=false).
+		if err := applyMergePlan(opts.ProjectRoot, *cfgMergePlan, true, false, result); err != nil {
+			return nil, fmt.Errorf("merging gtms.config: %w", err)
 		}
-		backupRel, bErr := backupConfigNeverOverwrite(opts.ProjectRoot)
-		if bErr != nil {
-			return nil, fmt.Errorf("backing up gtms.config: %w", bErr)
+	default:
+		// Fresh route. BUG-207 Owner Decision 2: in a renamed-parent project, path
+		// values whose canonical first segment is gtms/ are remapped under the active
+		// parent, with safe YAML quoting for parents like "qa #1".
+		content, cErr := freshConfigText(opts.Name, opts.Repo, opts.Preset, parent, opts.GuidanceSet)
+		if cErr != nil {
+			return nil, fmt.Errorf("building config: %w", cErr)
 		}
-		result.ConfigBackup = backupRel
+		if err := writeConfigAtomic(opts.ProjectRoot, []byte(content), 0o644); err != nil {
+			return nil, fmt.Errorf("writing config: %w", err)
+		}
+		result.ConfigCreatedFresh = true
+		result.FilesCreated = append(result.FilesCreated, "gtms.config")
 	}
-
-	// Write config. BUG-207 Owner Decision 2: in a renamed-parent project, path
-	// values whose canonical first segment is gtms/ are remapped under the active
-	// parent, with safe YAML quoting for parents like "qa #1".
-	cfgPath, err := writeConfigForParent(opts.ProjectRoot, opts.Name, opts.Repo, opts.Preset, parent)
-	if err != nil {
-		return nil, fmt.Errorf("writing config: %w", err)
-	}
-	result.ConfigPath = cfgPath
-	result.FilesCreated = append(result.FilesCreated, "gtms.config")
 
 	// ENH-180: Write starter Agent Skills catalog (all presets).
 	// Five spec-compliant skills covering the GTMS pipeline workflow,
@@ -214,15 +310,11 @@ func Init(opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	// ENH-160: Write manual-execute-script adapter (all presets)
-	if err := writeParentFileIfNotExists(opts.ProjectRoot, "gtms/adapters/manual-execute-script.sh", []byte(manualExecuteScript), parent, result); err != nil {
-		return nil, err
-	}
-
-	// ENH-160: Write agent-execute-script adapter (all presets, dormant)
-	if err := writeParentFileIfNotExists(opts.ProjectRoot, "gtms/adapters/agent-execute-script.sh", []byte(agentExecuteScript), parent, result); err != nil {
-		return nil, err
-	}
+	// ENH-160 / BUG-215: the manual-execute-script and agent-execute-script
+	// adapters (all presets; agent is dormant) are installed through the common
+	// upgrade path in installCommonAssets above (BUG-215 Decision 5), so an
+	// untouched earlier copy is refreshed under --force and an edited copy keeps a
+	// .gtms-new companion. They were previously create-only here.
 
 	// ENH-135: Ship gtms/tasks/.README.md warning file.
 	if err := writeParentFileIfNotExists(opts.ProjectRoot, "gtms/tasks/.README.md", []byte(tasksReadmeContent), parent, result); err != nil {
@@ -682,12 +774,221 @@ func installPresetAssetsForParent(projectRoot, preset string, force bool, result
 	if !ok {
 		return nil // no assets for this preset
 	}
+	// BUG-197 fix round 2: the bats runner and its classifier must be kept
+	// compatible across gtms init --force. The runner calls count_bats_skips,
+	// defined only by the current classifier, so it is applied through a dedicated
+	// path that keys off the classifier's actual post-apply state.
+	if preset == PresetBats {
+		return installBatsAssetsForParent(projectRoot, assets, force, result, parent)
+	}
 	for _, asset := range assets {
 		if err := applyUpgradeableAssetForParent(projectRoot, asset, force, result, parent); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// batsRunnerRelPath and batsClassifierRelPath are the canonical RelPaths of the
+// two coupled bats preset assets (BUG-197).
+const batsRunnerRelPath = "gtms/adapters/bats-runner.sh"
+const batsClassifierRelPath = "gtms/adapters/lib/bats-tap.sh"
+
+// installBatsAssetsForParent installs the bats preset assets with the runner
+// coupled to the classifier (BUG-197, fix round 2 -- REV-322).
+//
+// The scaffolded runner calls count_bats_skips, which only the CURRENT classifier
+// defines. gtms init --force upgrades each preset asset independently, so a naive
+// loop could leave a new runner (prior-upgraded, or freshly written into an
+// absent slot) beside a classifier that stayed stale (user-edited, an
+// unrecognised body, or a symlink / FIFO / escaping path the apply path refuses).
+// The new runner would then call an undefined function and, under set -e, die on a
+// skipped run before writing a result contract.
+//
+// The coupling, as REV-322 (Claude + Codex) recommended:
+//  1. Apply the classifier FIRST, through the normal guarded apply path.
+//  2. Install or upgrade the runner only when the live classifier is confirmed
+//     CURRENT after that apply (always true on a fresh, non-force init, where the
+//     classifier was just written). The confirmation Lstats the unresolved leaf
+//     and never opens a non-regular object, so a symlink / FIFO / escaping
+//     classifier reads as "not current" without a read-through or a hang.
+//  3. Otherwise keep any existing runner and offer the corrected runner as a
+//     .gtms-new companion -- including the absent-runner case, where only the
+//     companion is written -- and warn the user to apply the classifier proposal
+//     first.
+//
+// Applying the classifier before the runner also means a failed classifier write
+// aborts before the runner is touched, so a half-applied refresh never leaves an
+// incompatible new-runner + old-classifier pair.
+func installBatsAssetsForParent(projectRoot string, assets []PresetAsset, force bool, result *Result, parent string) error {
+	var classifier, runner PresetAsset
+	var rest []PresetAsset
+	for _, a := range assets {
+		switch a.RelPath {
+		case batsClassifierRelPath:
+			classifier = a
+		case batsRunnerRelPath:
+			runner = a
+		default:
+			rest = append(rest, a)
+		}
+	}
+
+	// 1. Classifier first, through the guarded apply path.
+	if err := applyUpgradeableAssetForParent(projectRoot, classifier, force, result, parent); err != nil {
+		return err
+	}
+
+	// 2. Runner, coupled to the classifier's ACTUAL post-apply state, for both
+	// forced and non-forced installs. A non-force init keeps an existing classifier
+	// without upgrading it, so a config-less repo that already holds an old or
+	// edited bats-tap.sh and no runner would otherwise get the new runner beside a
+	// stale classifier (REV-323 CODEX-001 / CLAUDE-001). Install or upgrade the
+	// runner only when the classifier is confirmed current; otherwise keep any
+	// existing runner and offer the corrected one as a companion.
+	if batsClassifierIsCurrent(projectRoot, parent) {
+		if err := applyUpgradeableAssetForParent(projectRoot, runner, force, result, parent); err != nil {
+			return err
+		}
+	} else {
+		if err := offerBatsRunnerCompanion(projectRoot, runner, result, parent); err != nil {
+			return err
+		}
+	}
+
+	// 3. Any remaining bats assets (the automate template) normally.
+	for _, a := range rest {
+		if err := applyUpgradeableAssetForParent(projectRoot, a, force, result, parent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// batsClassifierIsCurrent reports whether the on-disk classifier is, right now, a
+// regular, project-contained file whose content equals the current shipped
+// classifier (EOL-insensitive). It is called AFTER the classifier's own apply, so
+// a true result means the classifier ends the refresh defining count_bats_skips.
+//
+// It Lstats the UNRESOLVED leaf and never opens a non-regular object: a symlink,
+// FIFO, device or reparse point at the classifier path reads as "not current"
+// without a read-through or a blocking open (CODEX-002 FIFO hang). Containment is
+// enforced with the same guard the apply path uses, so an escaping path is also
+// "not current" (CODEX-001). Any of these states means the apply path left the
+// classifier stale, so the runner must not be upgraded.
+func batsClassifierIsCurrent(projectRoot, parent string) bool {
+	destRel := remapParent(batsClassifierRelPath, parent)
+	// Containment first, matching the apply path. An escaping path is not current.
+	if _, _, err := pathsafe.ResolveUnderRoot(projectRoot, destRel); err != nil {
+		return false
+	}
+	// Lstat the unresolved leaf; never open anything that is not a regular file.
+	lexPath := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(destRel)))
+	info, err := os.Lstat(lexPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := os.ReadFile(lexPath)
+	if err != nil {
+		return false
+	}
+	return equalIgnoringEOL(string(data), batsTapHelper)
+}
+
+// offerBatsRunnerCompanion keeps any existing runner and offers the corrected
+// runner as a .gtms-new companion, used when the classifier did not end the
+// refresh current (BUG-197 fix round 2). It mirrors the apply path's leaf and
+// containment vetoes so a non-regular or escaping runner leaf is refused, not
+// opened or clobbered, and reuses writeCompanionKept for the next-free-slot logic.
+// The absent-runner case writes only the companion -- never a working runner
+// beside a stale classifier. A runner already equal to the corrected body is left
+// as is (the classifier's own companion guides the remaining fix).
+func offerBatsRunnerCompanion(projectRoot string, runner PresetAsset, result *Result, parent string) error {
+	destRel := remapParent(runner.RelPath, parent)
+	lexPath := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(destRel)))
+	info, statErr := os.Lstat(lexPath)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return fmt.Errorf("inspecting %s: %w", destRel, statErr)
+	}
+	present := statErr == nil
+	if present && !info.Mode().IsRegular() {
+		result.FilesSkipped = append(result.FilesSkipped, destRel)
+		result.FilesRefused = append(result.FilesRefused, destRel)
+		result.Warnings = append(result.Warnings, nonRegularRefusalWarning(destRel, info.Mode()))
+		return nil
+	}
+	absPath, _, resolveErr := pathsafe.ResolveUnderRoot(projectRoot, destRel)
+	if resolveErr != nil {
+		result.FilesSkipped = append(result.FilesSkipped, destRel)
+		result.FilesRefused = append(result.FilesRefused, destRel)
+		result.Warnings = append(result.Warnings, containmentRefusalWarning(destRel, resolveErr))
+		return nil
+	}
+	if present {
+		existing, readErr := os.ReadFile(absPath)
+		if readErr != nil {
+			return fmt.Errorf("reading %s: %w", destRel, readErr)
+		}
+		if equalIgnoringEOL(string(existing), runner.Content) {
+			// Already the corrected runner; nothing to offer.
+			result.FilesSkipped = append(result.FilesSkipped, destRel)
+			return nil
+		}
+	} else {
+		// Runner absent: ensure its directory exists through the containment-aware
+		// writer, never a direct os.MkdirAll (BUG-213). In the reachable flow the
+		// classifier was applied first into gtms/adapters/lib/, so this directory
+		// already exists; the call is a cheap, sanctioned safeguard.
+		if resolveErr, fatalErr := safeMkdirContained(projectRoot, filepath.ToSlash(filepath.Dir(destRel))); fatalErr != nil {
+			return fatalErr
+		} else if resolveErr != nil {
+			result.FilesSkipped = append(result.FilesSkipped, destRel)
+			result.FilesRefused = append(result.FilesRefused, destRel)
+			result.Warnings = append(result.Warnings, containmentRefusalWarning(destRel, resolveErr))
+			return nil
+		}
+	}
+	// Keep whatever is at the runner path (possibly nothing) and write the
+	// corrected runner as a companion, so no working runner is created beside a
+	// stale classifier.
+	companionRel, preserved, created, err := writeCompanionKept(absPath, runner, destRel, result)
+	if err != nil {
+		return err
+	}
+	// Name the exact companion that was written, numbered or not (REV-323
+	// CODEX-002). A real runner left untouched gets the same conflict wording the
+	// refresh specs (tc-4f5438fe, tc-e6254930) assert; an absent runner gets an
+	// accurate "not installed" line. Both are followed by the apply-order guidance,
+	// which names the remapped classifier path (never a hardcoded gtms/ path).
+	if present {
+		result.Warnings = append(result.Warnings, conflictWarning(destRel, companionRel))
+	} else {
+		result.Warnings = append(result.Warnings, batsRunnerAbsentCompanionWarning(destRel, companionRel))
+	}
+	if created && preserved != "" {
+		result.Warnings = append(result.Warnings, preservedCompanionWarning(preserved, companionRel))
+	}
+	result.Warnings = append(result.Warnings, batsRunnerDeferredGuidance(remapParent(batsClassifierRelPath, parent)))
+	return nil
+}
+
+// batsRunnerAbsentCompanionWarning is the message when there was no runner on
+// disk: only the corrected runner companion was written, never a working runner
+// beside a stale classifier. It names the exact companion path.
+func batsRunnerAbsentCompanionWarning(runnerRel, companionRel string) string {
+	return fmt.Sprintf("%s was not installed because the bats classifier is not the current "+
+		"shipped version. The corrected runner was written to %s; apply the classifier proposal, "+
+		"then rename %s to %s.", runnerRel, companionRel, companionRel, runnerRel)
+}
+
+// batsRunnerDeferredGuidance tells the operator to apply the classifier proposal
+// before the runner proposal, naming the remapped classifier path so a renamed
+// project folder is reported correctly (REV-323 CODEX-002). It deliberately avoids
+// the "differs from the shipped version and was left untouched" phrasing so it
+// never inflates the per-file conflict-note counts the refresh specs assert.
+func batsRunnerDeferredGuidance(classifierRel string) string {
+	return fmt.Sprintf("Apply the %s proposal first, then the bats runner proposal: the corrected "+
+		"runner calls count_bats_skips, which only the current classifier defines.", classifierRel)
 }
 
 // installCommonAssets applies the same absent->write / upgrade-or-companion logic to the
@@ -853,23 +1154,45 @@ func applyUpgradeableAssetForParent(projectRoot string, asset PresetAsset, force
 // the shipped version goes to the next free `.gtms-new.N` and the operator is
 // told their companion was preserved.
 func writeCompanion(absPath string, asset PresetAsset, destRel string, result *Result) error {
+	companionRel, preserved, created, err := writeCompanionKept(absPath, asset, destRel, result)
+	if err != nil {
+		return err
+	}
+	result.Warnings = append(result.Warnings, conflictWarning(destRel, companionRel))
+	if created && preserved != "" {
+		result.Warnings = append(result.Warnings, preservedCompanionWarning(preserved, companionRel))
+	}
+	return nil
+}
+
+// writeCompanionKept finds the next free .gtms-new[.N] slot beside absPath (one
+// not already holding asset.Content), writes the asset there unless such a
+// companion already exists, and records the skip/create outcome on result. It
+// emits NO warnings -- callers add context-appropriate ones. It returns the chosen
+// companion RelPath, the first out-of-date companion it stepped past (preserved,
+// empty if none), and whether it wrote a new file (created is false when an
+// existing companion already held the content). Extracted from writeCompanion
+// (BUG-197 fix round 2) so the coupled bats-runner path can reuse the hardened
+// slot logic -- including the REV-165 Lstat/EOL-insensitive guards -- with its own
+// warning wording.
+func writeCompanionKept(absPath string, asset PresetAsset, destRel string, result *Result) (companionRel, preserved string, created bool, err error) {
 	baseRel := destRel + ".gtms-new"
 	baseAbs := absPath + ".gtms-new"
 
-	companionRel, companionAbs := baseRel, baseAbs
-	preserved := ""
+	companionRel = baseRel
+	companionAbs := baseAbs
 	for n := 2; ; n++ {
 		info, statErr := os.Lstat(companionAbs)
 		if os.IsNotExist(statErr) {
 			break // free slot
 		}
 		if statErr != nil {
-			return fmt.Errorf("inspecting %s: %w", companionRel, statErr)
+			return "", "", false, fmt.Errorf("inspecting %s: %w", companionRel, statErr)
 		}
 		if info.Mode().IsRegular() {
 			existing, readErr := os.ReadFile(companionAbs)
 			if readErr != nil {
-				return fmt.Errorf("reading %s: %w", companionRel, readErr)
+				return "", "", false, fmt.Errorf("reading %s: %w", companionRel, readErr)
 			}
 			if equalIgnoringEOL(string(existing), asset.Content) {
 				// Already the current shipped content: nothing to write, and
@@ -880,8 +1203,7 @@ func writeCompanion(absPath string, asset PresetAsset, destRel string, result *R
 				// byte-for-byte compare treated it as user content and wrote a
 				// fresh numbered companion on every forced init.
 				result.FilesSkipped = append(result.FilesSkipped, destRel, companionRel)
-				result.Warnings = append(result.Warnings, conflictWarning(destRel, companionRel))
-				return nil
+				return companionRel, preserved, false, nil
 			}
 		}
 		if preserved == "" {
@@ -892,18 +1214,18 @@ func writeCompanion(absPath string, asset PresetAsset, destRel string, result *R
 	}
 
 	if err := writeFileAtomic(companionAbs, []byte(asset.Content), asset.Perm); err != nil {
-		return fmt.Errorf("writing %s: %w", companionRel, err)
+		return "", "", false, fmt.Errorf("writing %s: %w", companionRel, err)
 	}
 	result.FilesSkipped = append(result.FilesSkipped, destRel)
 	result.FilesCreated = append(result.FilesCreated, companionRel)
-	result.Warnings = append(result.Warnings, conflictWarning(destRel, companionRel))
-	if preserved != "" {
-		result.Warnings = append(result.Warnings,
-			fmt.Sprintf("%s already existed and differs from the shipped version, so it was "+
-				"left untouched; the current version was written to %s instead.",
-				preserved, companionRel))
-	}
-	return nil
+	return companionRel, preserved, true, nil
+}
+
+// preservedCompanionWarning tells the operator that an out-of-date .gtms-new
+// companion was left untouched and the current version went to a numbered slot.
+func preservedCompanionWarning(preserved, companionRel string) string {
+	return fmt.Sprintf("%s already existed and differs from the shipped version, so it was "+
+		"left untouched; the current version was written to %s instead.", preserved, companionRel)
 }
 
 // conflictWarning is the operator-facing text for a user-modified preset asset
@@ -1122,7 +1444,7 @@ var configPathKeys = map[string]struct{}{
 // "qa #1") round-trips as a value rather than being read as a YAML comment.
 func remapConfigPaths(configText, parent string) (string, error) {
 	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(configText), &doc); err != nil {
+	if err := yamldecode.Unmarshal([]byte(configText), &doc); err != nil {
 		return "", err
 	}
 	// doc is a DocumentNode; its first content child is the top-level mapping.
@@ -1308,7 +1630,15 @@ func writeExampleSkillsForParent(root string, result *Result, parent string) err
 		// refresh a stale v0.3.x copy. Skip it here to avoid a double write.
 		// ENH-232 Decision 9: the catalogue README joins the same upgrade catalogue, so
 		// init --force upgrades a pristine five-skill README in place. Skip it here too.
-		if relPath == skillCreateRelPath || relPath == skillCatalogueReadmeRelPath {
+		// ENH-272: the gtms-tests-prime skill likewise joins the common-asset upgrade
+		// catalogue so init --force refreshes a pristine earlier copy. Skip it here too.
+		// ENH-267: the gtms-compare skill likewise joins the common-asset upgrade catalogue
+		// (Decision 6) so init --force refreshes a pristine earlier copy. Skip it here too.
+		// ENH-249: the gtms-tests-execute skill likewise joins the common-asset upgrade
+		// catalogue (AC18) so init --force refreshes a pristine earlier copy. Skip it here too.
+		if relPath == skillCreateRelPath || relPath == skillCatalogueReadmeRelPath ||
+			relPath == skillPrimeRelPath || relPath == skillCompareRelPath ||
+			relPath == skillExecuteRelPath {
 			return nil
 		}
 
@@ -1359,13 +1689,54 @@ type DemoSeedResult struct {
 	GuidanceModified bool     // whether guidance.yaml was updated
 	Warnings         []string // BUG-203: conflict warnings from the create-demo.sh upgrade path
 	Notes            []string // BUG-203: upgrade notes from the create-demo.sh upgrade path
+
+	// ENH-238 merge reporting (OD17), mirroring Result's config-report fields.
+	ConfigBackup       string
+	ConfigChanged      bool
+	ConfigCreatedFresh bool
+	ConfigAddedKeys    []string
+	ConfigStaleNotes   []string
+	ConfigOverrides    []string
+	ConfigRemapped     []string
+	ConfigDemoSeeded   bool
+	ConfigCompanion    string
 }
 
-// DemoSeed seeds demo data into an existing GTMS project.
-// The project must already have a valid gtms.config (run Init first if needed).
-// BUG-203: force carries gtms init --force into the demo path so a stale v0.3.x
-// _demo/adapters/create-demo.sh is upgraded in place (rather than skipped as present).
-func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
+// DemoOptions carries the ENH-238 inputs for a --demo route. Name/Repo seed a
+// fresh demo config; NameOverride/RepoOverride/GuidanceSet fold flag values into
+// an existing-config merge.
+type DemoOptions struct {
+	Force        bool
+	Name         string
+	Repo         string
+	NameOverride *string
+	RepoOverride *string
+	GuidanceSet  *bool
+	// GeneralGitignoreRan is true when a preceding scaffold.Init already ran the
+	// general ensureGitignore step (the fresh and --force --demo routes). On the
+	// non-force `gtms init --demo` merge route Init is not called, so it is false
+	// and the backup path surfaces its own unsafe-.gitignore warning (AC26/OD12).
+	GeneralGitignoreRan bool
+
+	// ENH-237 OD9. Preset is the resolved project preset for the --force --demo route
+	// (R4): scaffold folders, runner assets, the config merge, the OD7 catalogue and the
+	// OD8 notes all use it instead of manual. It is "" on the non-force --demo route (R5),
+	// which keeps the manual preset and never touches the field. WriteBackPreset records
+	// project.preset when the project lacks it (OD2); PresetSource drives the OD12 line.
+	Preset          string
+	WriteBackPreset bool
+	PresetSource    string
+}
+
+// DemoSeed seeds demo data into a GTMS project, performing the single
+// gtms.config write for the --demo routes (ENH-238). On a fresh project (no
+// gtms.config) it writes the whole demo config with no backup; on an existing
+// project it merges only the absent demo entries into the user's config via the
+// byte-preserving text splice, with one change-only named backup (OD10/OD11/
+// OD12). A broken existing config is refused before any file is written (A1/OD2).
+// BUG-203: opts.Force carries gtms init --force into the demo path so a stale
+// v0.3.x _demo/adapters/create-demo.sh is upgraded in place.
+func DemoSeed(projectRoot string, opts DemoOptions) (*DemoSeedResult, error) {
 	result := &DemoSeedResult{}
 
 	// BUG-207 Owner Decisions 4 and 6 / CODEX-002: resolve the active parent through
@@ -1380,8 +1751,51 @@ func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
 		return nil, err
 	}
 
-	// Write demo files (skip if they already exist). create-demo.sh is handled
-	// separately below via the upgrade path (BUG-203), so it is not in this list.
+	// ENH-238 A1 + OD2: on an existing config, read and validate it BEFORE writing
+	// any demo file, so a broken config refuses with the rename hint and nothing in
+	// the project changes (tc-011fbae5 R3). A fresh demo has no config to validate.
+	configPath := filepath.Join(projectRoot, "gtms.config")
+	var userConfigBytes []byte
+	configExists := false
+	if info, statErr := os.Lstat(configPath); statErr == nil {
+		configExists = true
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("gtms.config is not a regular file (%s); refusing to back up or overwrite it. "+
+				"Replace it with a regular file and re-run", info.Mode().String())
+		}
+		userConfigBytes, err = os.ReadFile(configPath)
+		if err != nil {
+			return nil, fmt.Errorf("reading gtms.config: %w", err)
+		}
+		if _, verr := config.LoadFromBytes(userConfigBytes); verr != nil {
+			return nil, configRefusalError(verr)
+		}
+	}
+
+	// BUG-227 Decision 2 (defect fix): for an EXISTING config, compute the merge plan
+	// NOW -- before any demo file, guide or asset is written -- so a refusal (an
+	// unmergeable shape, or any planConfigMerge error) returns here and a refused run
+	// changes nothing on disk. This matches ENH-238 A1 ("plan before any change") and
+	// Decision 2 ("init stops before any change"). The plan is reused for the write
+	// below. A fresh demo (no config) cannot refuse, so its plan stays near the write.
+	var existingDemoPlan mergePlan
+	if configExists {
+		existingDemoPlan, err = planExistingDemoMerge(parent, userConfigBytes, opts)
+		if err != nil {
+			return nil, err
+		}
+		// REV-303/CODEX-002: if this plan will write a companion, run the Owner Decision 1
+		// companion scan READ-ONLY now, before any demo write, so an unreadable regular
+		// gtms.config.gtms-new stops the run with nothing written.
+		if err = precheckCompanionResolvable(projectRoot, existingDemoPlan); err != nil {
+			return nil, err
+		}
+	}
+
+	// Write demo files (skip if they already exist). The three demo scripts
+	// (create-demo.sh and the two demo automate scripts) are handled separately
+	// below via the upgrade path (BUG-203 / BUG-215 Decision 5), so they are not
+	// in this create-only list.
 	// BUG-213 Owner Decisions 1 and 3: each demo file routes through the
 	// containment-aware create-only writer, which creates the contained _demo/
 	// and _demo/adapters/ directories itself. A linked _demo/ never redirects a
@@ -1392,8 +1806,6 @@ func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
 		perm    os.FileMode
 	}{
 		{"_demo/login-feature.md", demoLoginRequirement, 0o644},
-		{"_demo/adapters/automate-demo-sh.sh", demoAutomateShScript, 0o755},
-		{"_demo/adapters/automate-demo-cmd.sh", demoAutomateCmdScript, 0o755},
 		{remapParent("gtms/test/guides/getting-started-with-ai.md", parent), demoBridgeGuideFor(parent), 0o644},
 	}
 
@@ -1413,17 +1825,21 @@ func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
 		}
 	}
 
-	// BUG-203: the demo create adapter joins the init --force upgrade path. A fresh demo
-	// writes it (absent -> created); a v0.3.x demo project under --force upgrades its
-	// stale copy in place (it wrote the pre-v2 header, so gtms create --adapter demo
-	// failed strict validation); an edited copy is kept with a .gtms-new companion. Route
-	// its outcome through a throwaway Result and fold it into the DemoSeedResult.
-	{
+	// BUG-203 / BUG-215: the three demo scripts join the init --force --demo upgrade
+	// path. A fresh demo writes each (absent -> created); a v0.3.x/v0.4.x demo project
+	// under --force --demo upgrades an untouched stale copy in place; an edited copy is
+	// kept with a .gtms-new companion. create-demo.sh is BUG-203; the two demo automate
+	// scripts join under BUG-215 Decision 5 (they were create-only). Route each outcome
+	// through a throwaway Result and fold it into the DemoSeedResult.
+	demoUpgradeScripts := []PresetAsset{
+		{RelPath: demoCreateScriptRelPath, Content: demoCreateScript, Perm: 0o755},
+		{RelPath: "_demo/adapters/automate-demo-sh.sh", Content: demoAutomateShScript, Perm: 0o755},
+		{RelPath: "_demo/adapters/automate-demo-cmd.sh", Content: demoAutomateCmdScript, Perm: 0o755},
+	}
+	for _, asset := range demoUpgradeScripts {
 		tmp := &Result{}
-		if err := applyUpgradeableAssetForParent(projectRoot,
-			PresetAsset{RelPath: demoCreateScriptRelPath, Content: demoCreateScript, Perm: 0o755},
-			force, tmp, parent); err != nil {
-			return nil, fmt.Errorf("installing %s: %w", demoCreateScriptRelPath, err)
+		if err := applyUpgradeableAssetForParent(projectRoot, asset, opts.Force, tmp, parent); err != nil {
+			return nil, fmt.Errorf("installing %s: %w", asset.RelPath, err)
 		}
 		result.FilesCreated = append(result.FilesCreated, tmp.FilesCreated...)
 		result.FilesSkipped = append(result.FilesSkipped, tmp.FilesSkipped...)
@@ -1431,64 +1847,55 @@ func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
 		result.Warnings = append(result.Warnings, tmp.Warnings...)
 	}
 
-	// Load and merge config
-	configPath := filepath.Join(projectRoot, "gtms.config")
-	cfg, err := config.LoadFromFile(configPath)
-	if err != nil {
-		return nil, fmt.Errorf("loading config for demo merge: %w", err)
+	// ENH-238: write gtms.config.
+	cfgResult := &Result{}
+	if !configExists {
+		// Fresh demo (OD10/OD12): build the whole demo config from the manual
+		// preset text (guidance folded), splice in the demo entries, and write it
+		// once with no backup. Reported under Created:.
+		base, bErr := freshConfigText(opts.Name, opts.Repo, PresetManual, parent, opts.GuidanceSet)
+		if bErr != nil {
+			return nil, fmt.Errorf("building demo config: %w", bErr)
+		}
+		plan, pErr := planConfigMerge([]byte(base), mergeFlags{demoSeed: true, seeded: false, activeParent: parent})
+		if pErr != nil {
+			return nil, fmt.Errorf("planning demo config: %w", pErr)
+		}
+		finalText := []byte(base)
+		if plan.changed && plan.mergedText != nil {
+			finalText = plan.mergedText
+		}
+		if err := writeConfigAtomic(projectRoot, finalText, 0o644); err != nil {
+			return nil, fmt.Errorf("writing demo config: %w", err)
+		}
+		cfgResult.ConfigCreatedFresh = true
+	} else {
+		// Existing demo merge (cases: --force --demo and non-force never-seeded
+		// --demo). OD10: add only absent demo entries; OD6 keeps a user-deleted demo
+		// adapter out on a seeded project. --force --demo also merges the manual
+		// preset (a no-op with today's keys) and applies OD6/OD7/OD8/OD16; the
+		// non-force --demo route refreshes no preset keys. The plan was computed above,
+		// before any write (BUG-227 Decision 2), so a refusal already returned.
+		//
+		// On the non-force --demo route no preceding Init ran ensureGitignore, so the
+		// backup path emits the AC26/OD12 unsafe-.gitignore warning itself; on the
+		// --force --demo route Init already warned, so it stays silent.
+		if err := applyMergePlan(projectRoot, existingDemoPlan, true, !opts.GeneralGitignoreRan, cfgResult); err != nil {
+			return nil, fmt.Errorf("merging demo config: %w", err)
+		}
 	}
-
-	// BUG-203 Owner Decision 1: back up gtms.config before the demo merge rewrites it,
-	// never clobbering an earlier backup. On a fresh demo this writes gtms.config.bak
-	// (the demo's long-standing backup); under --force Init already backed up the user's
-	// config, so this preserves that and writes a further numbered backup of the
-	// GTMS-generated config. This call is silent -- the user-facing backup is the one
-	// Init named.
-	if _, bErr := backupConfigNeverOverwrite(projectRoot); bErr != nil {
-		return nil, fmt.Errorf("backing up gtms.config: %w", bErr)
-	}
-
-	// Merge demo adapter entries
-	if cfg.Adapters == nil {
-		cfg.Adapters = make(map[string]map[string]*config.AdapterConfig)
-	}
-	if cfg.Adapters["create"] == nil {
-		cfg.Adapters["create"] = make(map[string]*config.AdapterConfig)
-	}
-	if cfg.Adapters["automate"] == nil {
-		cfg.Adapters["automate"] = make(map[string]*config.AdapterConfig)
-	}
-	if cfg.Adapters["execute"] == nil {
-		cfg.Adapters["execute"] = make(map[string]*config.AdapterConfig)
-	}
-
-	cfg.Adapters["create"]["demo"] = &config.AdapterConfig{
-		Mode:   "sync",
-		Script: "_demo/adapters/create-demo.sh",
-	}
-	cfg.Adapters["automate"]["demo-sh"] = &config.AdapterConfig{
-		Mode:   "sync",
-		Script: "_demo/adapters/automate-demo-sh.sh",
-	}
-	cfg.Adapters["automate"]["demo-cmd"] = &config.AdapterConfig{
-		Mode:   "sync",
-		Script: "_demo/adapters/automate-demo-cmd.sh",
-	}
-	cfg.Adapters["execute"]["demo-sh"] = &config.AdapterConfig{
-		Mode:    "sync",
-		Command: "sh {artefact_file}",
-	}
-	cfg.Adapters["execute"]["demo-cmd"] = &config.AdapterConfig{
-		Mode:    "sync",
-		Command: "cmd /c {artefact_file}",
-	}
-
-	cfg.DemoSeeded = true
-
-	if err := config.WriteConfig(configPath, cfg); err != nil {
-		return nil, fmt.Errorf("writing config with demo entries: %w", err)
-	}
-	result.ConfigModified = true
+	// Mirror the config-report fields onto the demo result for OD17 output.
+	result.ConfigModified = cfgResult.ConfigChanged
+	result.ConfigChanged = cfgResult.ConfigChanged
+	result.ConfigCreatedFresh = cfgResult.ConfigCreatedFresh
+	result.ConfigBackup = cfgResult.ConfigBackup
+	result.ConfigAddedKeys = cfgResult.ConfigAddedKeys
+	result.ConfigStaleNotes = cfgResult.ConfigStaleNotes
+	result.ConfigOverrides = cfgResult.ConfigOverrides
+	result.ConfigRemapped = cfgResult.ConfigRemapped
+	result.ConfigDemoSeeded = cfgResult.ConfigDemoSeeded
+	result.ConfigCompanion = cfgResult.ConfigCompanion
+	result.Warnings = append(result.Warnings, cfgResult.Warnings...)
 
 	// Update guidance.yaml (BUG-213: may be withheld if a guidance file is unsafe).
 	modified, warn, gErr := UpdateDemoGuidance(projectRoot)
@@ -1501,6 +1908,88 @@ func DemoSeed(projectRoot string, force bool) (*DemoSeedResult, error) {
 	}
 
 	return result, nil
+}
+
+// planExistingDemoMerge builds the demo merge flags for an EXISTING gtms.config and
+// returns the plan. It is pure (no filesystem writes): DemoSeed calls it before any
+// demo write, and PreflightDemoMerge calls it before the caller's Init, so a refusal
+// (BUG-227 Decision 2) or any planConfigMerge error surfaces before any change.
+func planExistingDemoMerge(parent string, userConfigBytes []byte, opts DemoOptions) (mergePlan, error) {
+	cfg, lErr := config.LoadFromBytes(userConfigBytes)
+	if lErr != nil {
+		return mergePlan{}, configRefusalError(lErr)
+	}
+	flags := mergeFlags{
+		demoSeed:     true,
+		seeded:       cfg.DemoSeeded,
+		guidanceSet:  opts.GuidanceSet,
+		nameOverride: opts.NameOverride,
+		repoOverride: opts.RepoOverride,
+	}
+	if opts.Force {
+		flags.forceRoute = true
+		flags.activeParent = parent
+		// ENH-237 OD9: --force --demo refreshes with the project's own preset, not manual.
+		demoPreset := opts.Preset
+		if demoPreset == "" {
+			demoPreset = PresetManual
+		}
+		shippedNode, curDefaults, sErr := shippedConfigNodeForPreset(opts.Name, opts.Repo, demoPreset, parent)
+		if sErr != nil {
+			return mergePlan{}, sErr
+		}
+		flags.shippedNode = shippedNode
+		flags.currentDefaults = curDefaults
+		flags.preset = demoPreset
+		if opts.WriteBackPreset {
+			flags.presetWriteBack = demoPreset
+		}
+	}
+	plan, pErr := planConfigMerge(userConfigBytes, flags)
+	if pErr != nil {
+		return mergePlan{}, fmt.Errorf("planning demo config merge: %w", pErr)
+	}
+	return plan, nil
+}
+
+// PreflightDemoMerge computes the demo config merge for an EXISTING gtms.config WITHOUT
+// writing anything, so a BUG-227 Decision 2 refusal (or any planConfigMerge error)
+// surfaces before the caller makes ANY filesystem change. The `gtms init --force --demo`
+// route runs Init -- which scaffolds folders, .gitignore and preset assets -- before
+// DemoSeed, so the CLI calls this first to fail closed before Init writes. A fresh
+// project (no gtms.config) has nothing to refuse and returns nil, so this is safe to
+// call only when a config already exists. It mirrors DemoSeed's own pre-write checks
+// (active-parent resolution and the config read/validate), so it never passes where
+// DemoSeed would later refuse.
+func PreflightDemoMerge(projectRoot string, opts DemoOptions) error {
+	parent, err := resolveActiveParent(Options{ProjectRoot: projectRoot})
+	if err != nil {
+		return err
+	}
+	configPath := filepath.Join(projectRoot, "gtms.config")
+	info, statErr := os.Lstat(configPath)
+	if statErr != nil {
+		return nil // no existing config: the fresh route cannot refuse
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("gtms.config is not a regular file (%s); refusing to back up or overwrite it. "+
+			"Replace it with a regular file and re-run", info.Mode().String())
+	}
+	userConfigBytes, rErr := os.ReadFile(configPath)
+	if rErr != nil {
+		return fmt.Errorf("reading gtms.config: %w", rErr)
+	}
+	if _, verr := config.LoadFromBytes(userConfigBytes); verr != nil {
+		return configRefusalError(verr)
+	}
+	plan, pErr := planExistingDemoMerge(parent, userConfigBytes, opts)
+	if pErr != nil {
+		return pErr
+	}
+	// REV-303/CODEX-002: on the --force --demo route Init runs after this and would
+	// scaffold before the apply-time companion scan, so surface an unreadable companion
+	// here, read-only, before Init writes anything.
+	return precheckCompanionResolvable(projectRoot, plan)
 }
 
 // UpdateDemoGuidance refreshes demo-specific guidance in .gtms/guidance.yaml,
@@ -1852,27 +2341,31 @@ func ensureGitignoreForParent(projectRoot string, result *Result, parent string)
 //
 // BUG-208: it uses the same leaf classification as ensureGitignore. On any unsafe leaf
 // (symlink, dangling symlink, directory, FIFO/special file, hard link) it leaves the file
-// untouched and stays SILENT: ensureGitignore runs first on the same path and has already
-// emitted the one consolidated warning (D2), whose entry list already includes
-// /gtms.config.bak*. Emitting a second warning here would duplicate it, and the retired
-// `.gitignore is not a regular file` / `skipped adding` wording is now forbidden.
-func ensureGitignoreHasConfigBak(projectRoot string) error {
+// untouched and returns a warning naming .gitignore and the /gtms.config.bak* entry to add
+// by hand (ENH-238 AC26/OD12). The CALLER decides whether to surface that warning: on the
+// --force routes the general ensureGitignore step has already emitted the one consolidated
+// warning (D2), whose entry list already includes /gtms.config.bak*, so the caller suppresses
+// this one to avoid a duplicate; on the non-force `gtms init --demo` merge route ensureGitignore
+// does NOT run, so the caller surfaces this warning (otherwise the symlinked .gitignore would
+// be left silent -- the ENH-238 defect). The retired `.gitignore is not a regular file` /
+// `skipped adding` wording is still avoided.
+func ensureGitignoreHasConfigBak(projectRoot string) (warning string, err error) {
 	gitignorePath := filepath.Join(projectRoot, ".gitignore")
-	state, err := classifyGitignore(gitignorePath)
-	if err != nil {
-		return err
+	state, cerr := classifyGitignore(gitignorePath)
+	if cerr != nil {
+		return "", cerr
 	}
 	switch state.kind {
 	case kindAbsent:
-		return os.WriteFile(gitignorePath, []byte(configBakIgnorePattern+"\n"), 0o644)
+		return "", os.WriteFile(gitignorePath, []byte(configBakIgnorePattern+"\n"), 0o644)
 	case kindRegular:
 		data, rerr := os.ReadFile(gitignorePath)
 		if rerr != nil {
-			return rerr
+			return "", rerr
 		}
 		for _, line := range splitLines(string(data)) {
 			if strings.TrimSpace(line) == configBakIgnorePattern {
-				return nil // already ignored
+				return "", nil // already ignored
 			}
 		}
 		content := string(data)
@@ -1880,12 +2373,21 @@ func ensureGitignoreHasConfigBak(projectRoot string) error {
 			content += "\n"
 		}
 		content += configBakIgnorePattern + "\n"
-		return os.WriteFile(gitignorePath, []byte(content), 0o644)
+		return "", os.WriteFile(gitignorePath, []byte(content), 0o644)
 	default:
-		// Unsafe leaf: ensureGitignore already warned (D2); do not write through
-		// the link and do not add a second warning.
-		return nil
+		// Unsafe leaf: do not write through the link; return the warning for the
+		// caller to surface (or suppress on the --force routes).
+		return gitignoreBakSkipWarning(state), nil
 	}
+}
+
+// gitignoreBakSkipWarning is the ENH-238 AC26/OD12 warning for an unsafe .gitignore
+// on a route that wrote a config backup: it names .gitignore, the unsafe state and
+// the /gtms.config.bak* entry the user must add by hand. It reuses the stable
+// `skipped updating .gitignore` token so the acceptance checks match.
+func gitignoreBakSkipWarning(state gitignoreState) string {
+	return fmt.Sprintf("skipped updating .gitignore: it is a %s (%s), so GTMS left it untouched rather than write through it. "+
+		"Add this entry to it by hand:\n    %s", state.stateWord(), state.mode.String(), configBakIgnorePattern)
 }
 
 // splitLines splits a string into lines, handling both \n and \r\n.

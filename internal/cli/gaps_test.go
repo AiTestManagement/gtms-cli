@@ -236,7 +236,10 @@ func TestRunGapsFolderSummary_Empty(t *testing.T) {
 
 	out := buf.String()
 	assert.Contains(t, out, "No test cases found.")
-	assert.Contains(t, out, "gtms create")
+	// BUG-236: the Next hint is guidance now -- it leaves stdout (to stderr with
+	// guidance on, silent with guidance off), so the stdout buffer no longer holds it.
+	assert.NotContains(t, out, "Next:")
+	assert.NotContains(t, out, "gtms create")
 }
 
 func TestRunGaps_EmptyProjectMessage(t *testing.T) {
@@ -944,8 +947,11 @@ title: Multi-framework folder summary
 
 // TestRunGaps_ManualFail_NotInCurrentlyFailing covers Finding #2: manual
 // rows are excluded from result-based wiring-unit categories. A manual-only
-// TC with result: fail surfaces via NoAutomation.ManualCoverage="recorded",
-// not via CurrentlyFailing.
+// TC with result: fail surfaces via NoAutomation.ManualCoverage, not via
+// CurrentlyFailing. ENH-253 (Decision 1/4): a fail typed into the file with no
+// execution record is now "filled" (not the old ENH-134 "recorded"); the
+// regression intent -- excluded from CurrentlyFailing, present in NoAutomation --
+// is unchanged.
 func TestRunGaps_ManualFail_NotInCurrentlyFailing(t *testing.T) {
 	root := t.TempDir()
 
@@ -974,8 +980,8 @@ title: Manual fail
 		"manual-only fail must not surface in CurrentlyFailing (wiring-unit category)")
 	require.Len(t, report.NoAutomation, 1,
 		"manual-only TC must still surface in NoAutomation")
-	assert.Equal(t, "recorded", report.NoAutomation[0].ManualCoverage,
-		"manual fail is captured as ManualCoverage:recorded")
+	assert.Equal(t, "filled", report.NoAutomation[0].ManualCoverage,
+		"ENH-253: a manual fail typed in with no execution record is ManualCoverage:filled")
 }
 
 // TestRunGaps_ManualSkip_NotInRuntimeSkipped: same exclusion for skip.

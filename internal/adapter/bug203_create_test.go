@@ -36,12 +36,12 @@ func TestBUG203_StaleProducerHint_BuiltinNamesTemplate(t *testing.T) {
 	hint := staleScaffoldProducerHint(resolved, ac, root, staleViolation())
 	assert.Contains(t, hint, "gtms/test/templates/manual-testcase.template.md",
 		"a builtin create must name the role testcase template as the producer")
-	// REV-209 R2-CLAUDE-001: the actionable command is the preset form (plain
-	// `gtms init --force` is a no-op in an existing project).
-	assert.Contains(t, hint, "gtms init --force --preset",
-		"the hint must name the preset refresh command")
-	assert.Contains(t, hint, "manual, bats, or playwright",
-		"the hint must offer the three preset choices")
+	// ENH-237 OD5: bare `gtms init --force` now refreshes with the project's recorded
+	// or detected preset, so the hint names that form (no --preset to remember).
+	assert.Contains(t, hint, "gtms init --force to refresh",
+		"the hint must name the bare init-force refresh command")
+	assert.Contains(t, hint, "recorded or detected preset",
+		"the hint must say GTMS uses the recorded or detected preset")
 }
 
 func TestBUG203_StaleProducerHint_ScriptNamesScript(t *testing.T) {
@@ -58,9 +58,9 @@ func TestBUG203_StaleProducerHint_ScriptNamesScript(t *testing.T) {
 	hint := staleScaffoldProducerHint(resolved, ac, root, staleViolation())
 	assert.Contains(t, hint, "gtms/adapters/manual-create-script.sh",
 		"a configured shipped script create must name the script as the producer")
-	assert.Contains(t, hint, "gtms init --force --preset",
-		"a shipped scaffolded create script is refreshed by the preset form")
-	assert.Contains(t, hint, "manual, bats, or playwright")
+	assert.Contains(t, hint, "gtms init --force to refresh",
+		"a shipped scaffolded create script is refreshed by bare init --force (ENH-237 OD5)")
+	assert.Contains(t, hint, "recorded or detected preset")
 }
 
 // REV-209 CLAUDE-002: a producer under _demo/ is only refreshed by the demo refresh
@@ -374,13 +374,14 @@ func TestBUG203_StaleScriptCreate_QuarantinesSpecAndNamesProducer(t *testing.T) 
 	require.NotNil(t, res)
 
 	assert.Equal(t, "error", res.Status)
-	// AC6: the failure names the shipped producing script and the actionable preset command.
+	// AC6: the failure names the shipped producing script and the actionable command.
 	assert.Contains(t, res.Summary, scriptRel,
 		"the failure must name the stale shipped producing script")
-	assert.Contains(t, res.Summary, "gtms init --force --preset",
-		"a shipped scaffolded create script is refreshed by the preset form")
-	assert.Contains(t, res.Summary, "manual, bats, or playwright",
-		"the hint must offer the three preset choices")
+	// ENH-237 OD5: bare `gtms init --force` refreshes with the recorded/detected preset.
+	assert.Contains(t, res.Summary, "gtms init --force to refresh",
+		"a shipped scaffolded create script is refreshed by bare init --force")
+	assert.Contains(t, res.Summary, "recorded or detected preset",
+		"the hint must say GTMS uses the recorded or detected preset")
 	// AC10: the failure headline and the preserved-at line.
 	assert.Contains(t, res.Summary, "Created spec failed validation.")
 	assert.Contains(t, res.Summary, "Rejected output preserved at:")

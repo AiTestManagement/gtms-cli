@@ -327,7 +327,7 @@ func TestENH231_Bulk_PostAdmissionFailuresKeepAcceptedHash(t *testing.T) {
 		cmd := &cobra.Command{Use: "execute"}
 		cmd.SetContext(ctx)
 		_ = captureStderr(t, func() {
-			_ = runBulkExecute(cmd, root, "drift", "", "", "", "", false, false, false, false)
+			_ = runBulkExecute(cmd, root, "drift", "", "", "", "", false, false, false, false, "", false, false, "", false)
 		})
 		assert.Equal(t, newArt, wiringArtefactHash(t, root, enh231TC),
 			"cancellation after admission must not roll back the accepted hash")
@@ -354,7 +354,7 @@ func TestENH231_ActiveTaskSkip_ExemptsManualAndAgent(t *testing.T) {
 	for _, r := range exempt {
 		require.True(t, adapter.IsManualFramework(r), r.Name)
 		assert.Empty(t, activeExecuteTaskSkip(root, enh231TC, r), "%s must not gain the active-task check (--force path)", r.Name)
-		assert.Empty(t, shouldSkipExecute(root, enh231TC, r, "manual", nil), "%s must not gain the active-task check (normal path)", r.Name)
+		assert.Empty(t, shouldSkipExecute(root, enh231TC, r, "manual", "", nil), "%s must not gain the active-task check (normal path)", r.Name)
 	}
 
 	automated := &adapter.ResolvedAdapter{Command: "execute", Name: "bats-runner",
@@ -386,7 +386,7 @@ func TestENH231_Bulk_ManualAndAgentKeepEarlyBypass(t *testing.T) {
 				cmd := &cobra.Command{Use: "execute"}
 				cmd.SetContext(context.Background())
 				out := captureStderr(t, func() {
-					_ = runBulkExecute(cmd, root, "drift", name, "", "", "", force, false, false, false)
+					_ = runBulkExecute(cmd, root, "drift", name, "", "", "", force, false, false, false, "", false, false, "", false)
 				})
 				assert.NotContains(t, out, "active task exists", "%s bulk must not gain the active-task check", name)
 				assert.Greater(t, countHandoffs(t, root), handoffsBefore, "%s bulk must still attempt the invocation", name)

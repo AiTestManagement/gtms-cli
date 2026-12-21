@@ -68,9 +68,11 @@ func TestWhatHappenedCreate_Error(t *testing.T) {
 // --- BUG-080: whatHappenedPrime uses manual-aware wording ---
 
 func TestWhatHappenedPrime_Success(t *testing.T) {
+	// BUG-252 Decision 4: manual-prime keeps the "Manual result template stamped" wording.
 	res := &adapter.InvokeResult{
 		Status:        "complete",
 		Target:        "tc-abc12345",
+		Adapter:       "manual-prime",
 		ArtifactCount: 1,
 	}
 
@@ -85,13 +87,42 @@ func TestWhatHappenedPrime_Success(t *testing.T) {
 
 func TestWhatHappenedPrime_SuccessNoCount(t *testing.T) {
 	res := &adapter.InvokeResult{
-		Status: "complete",
-		Target: "tc-abc12345",
+		Status:  "complete",
+		Target:  "tc-abc12345",
+		Adapter: "manual-prime",
 	}
 
 	result := whatHappenedPrime(res)
 	assert.Contains(t, result, "Manual result template stamped for tc-abc12345")
 	assert.NotContains(t, result, "file generated")
+}
+
+// --- BUG-252 Decision 4: the body names whose template it is, by prime adapter ---
+
+func TestWhatHappenedPrime_BodyByAdapter_BUG252(t *testing.T) {
+	cases := []struct {
+		adapter string
+		want    string
+	}{
+		{"agent-prime", "Agent result template stamped for tc-abc12345"},
+		{"agent-prime-script", "Agent result template stamped for tc-abc12345"},
+		{"manual-prime", "Manual result template stamped for tc-abc12345"},
+		{"manual-prime-script", "Manual result template stamped for tc-abc12345"},
+		{"team-prime", "Result template stamped for tc-abc12345"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.adapter, func(t *testing.T) {
+			res := &adapter.InvokeResult{Status: "complete", Target: "tc-abc12345", Adapter: tc.adapter}
+			got := whatHappenedPrime(res)
+			assert.Equal(t, tc.want, got)
+			if tc.adapter != "manual-prime" && tc.adapter != "manual-prime-script" {
+				assert.NotContains(t, got, "Manual")
+			}
+			if tc.adapter != "agent-prime" && tc.adapter != "agent-prime-script" {
+				assert.NotContains(t, got, "Agent")
+			}
+		})
+	}
 }
 
 func TestWhatHappenedPrime_Error(t *testing.T) {

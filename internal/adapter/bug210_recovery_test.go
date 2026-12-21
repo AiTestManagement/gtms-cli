@@ -89,7 +89,7 @@ func TestHandleSyncResult_ReservedRecovery_UpdateFailsReconstructSucceeds(t *tes
 
 	cfg := &config.Config{Project: config.ProjectConfig{Name: "Test", Repo: "org/test"}}
 	res, err := handleSyncResult(context.Background(), root, cfg, tf, resultPath,
-		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil)
+		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil, nil)
 
 	require.NoError(t, err, "a successful Reconstruct fallback is not a Go error")
 	require.NotNil(t, res)
@@ -131,7 +131,7 @@ func TestHandleSyncResult_ReservedRecovery_BothWritesFail(t *testing.T) {
 
 	cfg := &config.Config{Project: config.ProjectConfig{Name: "Test", Repo: "org/test"}}
 	res, err := handleSyncResult(context.Background(), root, cfg, tf, resultPath,
-		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil)
+		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil, nil)
 
 	require.Error(t, err, "a double persistence failure is a hard error")
 	assert.Nil(t, res)
@@ -180,7 +180,7 @@ func TestHandleSyncResult_ReservedRecovery_TripleFailure(t *testing.T) {
 
 	cfg := &config.Config{Project: config.ProjectConfig{Name: "Test", Repo: "org/test"}}
 	res, err := handleSyncResult(context.Background(), root, cfg, tf, resultPath,
-		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil)
+		reservedExecuteResolved(), &InvocationResult{ExitCode: 0}, "", nil, "", "", nil, nil)
 
 	require.Error(t, err, "a triple failure is a hard error")
 	assert.Nil(t, res)
@@ -214,7 +214,7 @@ func TestHandleSyncResult_NonReservedRecovery_UpdateFailsNoReconstruct(t *testin
 	}
 	cfg := &config.Config{Project: config.ProjectConfig{Name: "Test", Repo: "org/test"}}
 	res, err := handleSyncResult(context.Background(), root, cfg, tf, resultPath,
-		resolved, &InvocationResult{ExitCode: 0}, "", nil, "", "", nil)
+		resolved, &InvocationResult{ExitCode: 0}, "", nil, "", "", nil, nil)
 
 	require.Error(t, err, "a non-reserved recovery Update failure is a hard error")
 	assert.Nil(t, res)

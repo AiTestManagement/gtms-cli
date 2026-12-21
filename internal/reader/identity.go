@@ -127,6 +127,55 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+// CombineDiagnostics returns the union of two identity-diagnostic sets, deduplicated
+// by id (ambiguous), by path (unprovable / display-field) and by rel (results
+// refusals). The BUG-251 folder view holds two overlapping reads of the same scope --
+// the shallow read of the folder's own test cases and the recursive read of the whole
+// subtree -- and surfaces both through this union so every affected identity is named
+// exactly once (Decision 14: no warning twice). Because the recursive read covers the
+// shallow read's candidates and shares its global results scan, the union equals the
+// recursive set; combining them is defensive, and it consumes the shallow diagnostics
+// on the folder-view path rather than discarding them (ADR-024 policy (e)).
+func CombineDiagnostics(a, b IdentityDiagnostics) IdentityDiagnostics {
+	out := IdentityDiagnostics{
+		ambiguous:       append([]ambiguousDiag(nil), a.ambiguous...),
+		pathIssues:      append([]pathIssue(nil), a.pathIssues...),
+		handoffRefusals: append([]resultRefusal(nil), a.handoffRefusals...),
+		resultsOverlay:  a.resultsOverlay,
+		dirRefusal:      a.dirRefusal,
+	}
+	seenAmb := make(map[string]bool, len(out.ambiguous))
+	for _, x := range out.ambiguous {
+		seenAmb[x.id] = true
+	}
+	for _, x := range b.ambiguous {
+		if !seenAmb[x.id] {
+			out.ambiguous = append(out.ambiguous, x)
+			seenAmb[x.id] = true
+		}
+	}
+	for _, p := range b.pathIssues {
+		out.addPathIssue(p.path, p.message)
+	}
+	if out.dirRefusal == nil {
+		out.dirRefusal = b.dirRefusal
+	}
+	seenRef := make(map[string]bool, len(out.handoffRefusals))
+	for _, r := range out.handoffRefusals {
+		seenRef[r.rel] = true
+	}
+	for _, r := range b.handoffRefusals {
+		if !seenRef[r.rel] {
+			out.handoffRefusals = append(out.handoffRefusals, r)
+			seenRef[r.rel] = true
+		}
+	}
+	if out.resultsOverlay == nil {
+		out.resultsOverlay = b.resultsOverlay
+	}
+	return out
+}
+
 // addResultsRefusals folds the BUG-209 refusals carried up from the single
 // per-invocation results-directory scan (scanTerminalResults / scanAutomationRecords)
 // into the diagnostics, deduplicating handoff refusals by their first line so each

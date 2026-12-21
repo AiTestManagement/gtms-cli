@@ -807,6 +807,16 @@ func (s *Snapshot) resolveScopeSpelling(scopeRel string) string {
 	return scopeRel
 }
 
+// ScopeSpelling returns the real on-disk, project-relative (forward-slash) spelling
+// of the directory scopeRel names, decided by filesystem identity (the same rule
+// SelectFolder applies). It lets a caller place a folder's resolved base in the same
+// logical namespace as the owner paths SelectFolder returns, so an in-tree alias or a
+// case-varied folder name resolves to the directory the walk actually recorded. An
+// absent or unresolvable scope is returned unchanged (BUG-251 CODEX-001).
+func (s *Snapshot) ScopeSpelling(scopeRel string) string {
+	return s.resolveScopeSpelling(scopeRel)
+}
+
 // logicalInScope reports whether logicalRel is a member of scopeRel. scopeRel
 // must already carry the real on-disk spelling (resolveScopeSpelling), so the
 // comparison here is a plain prefix test over two strings the filesystem has

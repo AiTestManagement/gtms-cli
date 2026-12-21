@@ -75,7 +75,7 @@ func TestClassifyTriage_BUG193_ManualOnlySucceeds(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	task := seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "does not match original", "", "manual", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "does not match original", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "manual", rec.Framework)
 	assert.Equal(t, "fail", rec.Snapshot.Result)
@@ -96,7 +96,7 @@ func TestClassifyTriage_BUG193_PrimedOnlyRefused(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	writeManualResultBody(t, root, "tc-11111111", "fail") // primed + edited, never executed
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no execution result is available")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
@@ -109,7 +109,7 @@ func TestClassifyTriage_BUG193_ResultsDirRemovedRefused(t *testing.T) {
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
 	require.NoError(t, os.RemoveAll(filepath.Join(root, ".gtms", "results")))
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no execution result is available")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
@@ -122,7 +122,7 @@ func TestClassifyTriage_BUG193_AdapterNameNotFrameworkAlias(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual-execute", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual-execute", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "manual-execute")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual-execute"))
@@ -130,7 +130,7 @@ func TestClassifyTriage_BUG193_AdapterNameNotFrameworkAlias(t *testing.T) {
 
 	// Classification never reads the task file, and the real framework name
 	// classifies the same fixture.
-	_, err = ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err = ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.FileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
 }
@@ -140,7 +140,7 @@ func TestResolveTriageFramework_BUG193_ManualOnlyInferred(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "manual", rec.Framework)
 	assert.FileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
@@ -151,7 +151,7 @@ func TestResolveTriageFramework_BUG193_PrimedOnlyNoCandidate(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	writeManualResultBody(t, root, "tc-11111111", "fail")
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "", "", triageTestValues())
 	require.Error(t, err)
 	assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
 }
@@ -163,7 +163,7 @@ func TestResolveTriageFramework_BUG193_MixedAmbiguity(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "reqnroll", Result: "pass", ExecutedAt: "2026-09-10T15:14:00Z"})
 	seedManualExecution(t, root, "tc-22222222", "fail", "task-manual-2", "2026-09-10T16:34:00Z")
 
-	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "", "", triageTestValues())
 	require.Error(t, err)
 	msg := err.Error()
 	assert.Contains(t, msg, "Specify --framework")
@@ -181,13 +181,13 @@ func TestClassifyTriage_BUG193_ExplicitManualOnWiredCase(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "reqnroll", Result: "pass", ExecutedAt: "2026-09-10T15:14:00Z"})
 	seedManualExecution(t, root, "tc-22222222", "fail", "task-manual-2", "2026-09-10T16:34:00Z")
 
-	recM, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "manual", triageTestValues())
+	recM, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "fail", recM.Snapshot.Result)
 	assert.Equal(t, "task-manual-2", recM.Snapshot.Task)
 	assert.Equal(t, "gtms/manual/records/tc-22222222--manual.result.yaml", recM.Snapshot.Artefact)
 
-	recR, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "reqnroll", triageTestValues())
+	recR, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "reqnroll", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "pass", recR.Snapshot.Result)
 
@@ -212,7 +212,7 @@ func TestClassifyTriage_BUG193_NonManualOrphanStaysOrphan(t *testing.T) {
 	_, err := result.Create(root, rc)
 	require.NoError(t, err)
 
-	_, err = ClassifyTriage(root, "tc-33333333", "environment", "", "", "reqnroll", triageTestValues())
+	_, err = ClassifyTriage(root, "tc-33333333", "environment", "", "", "reqnroll", "", triageTestValues())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no execution result is available")
 	assert.NoFileExists(t, triageRecordPath(root, "tc-33333333", "reqnroll"))
@@ -222,7 +222,7 @@ func TestClassifyTriage_BUG193_NonManualOrphanStaysOrphan(t *testing.T) {
 	// seedWiring... only writes the artefact; write the wiring record itself.
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-33333333", Framework: "reqnroll", Artefact: "gtms/test/specs/reqnroll/tc-33333333.feature", SkipArtefactFile: true})
 
-	rec, err := ClassifyTriage(root, "tc-33333333", "environment", "", "", "reqnroll", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-33333333", "environment", "", "", "reqnroll", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "fail", rec.Snapshot.Result)
 	assert.Equal(t, "task-aaaa0003", rec.Snapshot.Task)
@@ -251,7 +251,7 @@ func TestClassifyTriage_BUG193_UnprovableArtefactRefused(t *testing.T) {
 		// Baseline valid handoff.
 		handoffArtefact(t, root, canonicalRel)
 		setup(root)
-		_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+		_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 		require.Error(t, err)
 		assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
 	}
@@ -283,7 +283,7 @@ func TestClassifyTriage_BUG193_UnprovableArtefactRefused(t *testing.T) {
 		require.NoError(t, os.WriteFile(outside, []byte("test_case_id: tc-11111111\nframework: manual\nresult: fail\n"), 0644))
 		require.NoError(t, os.Remove(manualRecordPath(root, "tc-11111111")))
 		require.NoError(t, os.Symlink(outside, manualRecordPath(root, "tc-11111111")))
-		_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+		_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 		require.Error(t, err)
 		assert.NoFileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
 	}
@@ -291,7 +291,7 @@ func TestClassifyTriage_BUG193_UnprovableArtefactRefused(t *testing.T) {
 	// Untampered control: the canonical pair classifies.
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.FileExists(t, triageRecordPath(root, "tc-11111111", "manual"))
 }
@@ -301,13 +301,13 @@ func TestClassifyTriage_BUG193_UnprovableArtefactRefused(t *testing.T) {
 func TestShowListTriage_BUG193_LaterManualPassChanged(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 
 	// Later manual pass (newer completed).
 	seedManualExecution(t, root, "tc-11111111", "pass", "task-manual-2", "2026-09-10T17:00:00Z")
 
-	view, err := ShowTriage(root, "tc-11111111", "manual")
+	view, err := ShowTriage(root, "tc-11111111", "manual", TriageSelect{})
 	require.NoError(t, err)
 	require.NotNil(t, view.ResultChanged)
 	assert.True(t, *view.ResultChanged, "snapshot fail vs latest pass must read as changed")
@@ -328,12 +328,12 @@ func TestClassifyTriage_BUG193_PostExecutionEditKeepsExecutedResult(t *testing.T
 	// Edit the file to pass WITHOUT executing again (handoff still says fail).
 	writeManualResultBody(t, root, "tc-11111111", "pass")
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "fail", rec.Snapshot.Result, "claim binds on identity, not on file content")
 	assert.Equal(t, "gtms/manual/records/tc-11111111--manual.result.yaml", rec.Snapshot.Artefact)
 
-	view, err := ShowTriage(root, "tc-11111111", "manual")
+	view, err := ShowTriage(root, "tc-11111111", "manual", TriageSelect{})
 	require.NoError(t, err)
 	require.NotNil(t, view.ResultChanged)
 	assert.False(t, *view.ResultChanged, "latest handoff is still the executed fail")
@@ -352,7 +352,7 @@ func TestClassifyTriage_BUG193_TaskFrameworkMismatchNonCausal(t *testing.T) {
 	scan.Close()
 	assert.True(t, hit, "the proven manual claim comes from the handoff, not the task file")
 
-	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 	assert.Equal(t, "manual", rec.Framework)
 }
@@ -365,7 +365,7 @@ func TestClassifyTriage_BUG193_TaskFrameworkMismatchNonCausal(t *testing.T) {
 func TestAttachTriage_BUG193_ManualOnlyCarriesTopLevelTriage(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 
 	// Detail (single-TC) view: strict --framework manual, as `gtms status <tc>
@@ -421,7 +421,7 @@ func TestAttachTriage_BUG193_WiredCaseNeverCarriesTopLevelTriage(t *testing.T) {
 	root := newManualProject(t, "tc-22222222")
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-22222222", Framework: "reqnroll", Result: "pass", ExecutedAt: "2026-09-10T15:14:00Z"})
 	seedManualExecution(t, root, "tc-22222222", "fail", "task-manual-2", "2026-09-10T16:34:00Z")
-	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-22222222", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 
 	// Remove the editable manual artefact after classification.
@@ -454,7 +454,7 @@ func TestAttachTriage_BUG193_WiredCaseNeverCarriesTopLevelTriage(t *testing.T) {
 	}
 
 	// The record itself is not lost: the triage read surface still finds it.
-	view, err := ShowTriage(root, "tc-22222222", "manual")
+	view, err := ShowTriage(root, "tc-22222222", "manual", TriageSelect{})
 	require.NoError(t, err)
 	assert.Equal(t, "environment", view.Record.Value)
 }
@@ -485,7 +485,7 @@ func writeRawManualHandoff(t *testing.T, root, fileName, tc, task, outcome, comp
 func TestAttachTriage_REV170_StrictNonManualFrameworkSuppressesManualCarrier(t *testing.T) {
 	root := newManualProject(t, "tc-11111111")
 	seedManualExecution(t, root, "tc-11111111", "fail", "task-manual-1", "2026-09-10T16:34:00Z")
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
@@ -541,7 +541,7 @@ func TestManualClaim_REV170_ProvenanceGateRefusesMalformedHandoffs(t *testing.T)
 			root := newManualProject(t, "tc-11111111")
 			writeManualResultBody(t, root, "tc-11111111", "fail")
 			writeRawManualHandoff(t, root, c.fileName, "tc-11111111", c.task, c.outcome, c.complete, c.status)
-			_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+			_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "no execution result is available")
 			assert.NoFileExists(t, filepath.Join(root, "gtms", "triage", "tc-11111111--manual.triage.yaml"))
@@ -551,7 +551,7 @@ func TestManualClaim_REV170_ProvenanceGateRefusesMalformedHandoffs(t *testing.T)
 		root := newManualProject(t, "tc-11111111")
 		writeManualResultBody(t, root, "tc-11111111", "fail")
 		writeRawManualHandoff(t, root, "task-aaaa0001.handoff.yaml", "tc-11111111", "task-aaaa0001", "fail", "2026-09-10T16:34:00Z", "complete")
-		rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+		rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 		require.NoError(t, err)
 		assert.Equal(t, "task-aaaa0001", rec.Snapshot.Task)
 	})
@@ -561,7 +561,7 @@ func TestManualClaim_REV170_ProvenanceGateRefusesMalformedHandoffs(t *testing.T)
 		root := newManualProject(t, "tc-11111111")
 		writeManualResultBody(t, root, "tc-11111111", "fail")
 		writeRawManualHandoff(t, root, "task-aaaa0001.handoff.yaml", "tc-11111111", "task-aaaa0001\x07", "fail", "2026-09-10T16:34:00Z", "complete")
-		rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", triageTestValues())
+		rec, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "manual", "", triageTestValues())
 		require.NoError(t, err)
 		assert.Equal(t, "task-aaaa0001", rec.Snapshot.Task)
 		for _, r := range rec.Snapshot.Task {

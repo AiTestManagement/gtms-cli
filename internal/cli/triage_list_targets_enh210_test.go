@@ -65,7 +65,7 @@ func TestTriageList_TrailingBackslashClassifiesAsFolder(t *testing.T) {
 	// Bare ID (no directory of that name) is a test-case target: the record lists.
 	out, err := runTriageCapStdout(t, "--list", "tc-99999999")
 	require.NoError(t, err)
-	assert.Contains(t, out, "tc-99999999 [bats] active -- environment",
+	assert.Contains(t, out, "tc-99999999 [bats] (no run) active -- environment",
 		"a bare test-case ID must list its record")
 
 	// Trailing backslash is an explicit folder signal: the absent folder is an
@@ -96,7 +96,7 @@ func TestTriageList_RecursiveRejectedForTestCaseTarget(t *testing.T) {
 	// -r stays valid for a folder target (decided by classification).
 	outFolder, err := runTriageCapStdout(t, "--list", "search", "-r")
 	require.NoError(t, err)
-	assert.Contains(t, outFolder, "tc-99999999 [bats] active -- environment")
+	assert.Contains(t, outFolder, "tc-99999999 [bats] (no run) active -- environment")
 }
 
 func TestTriageList_BroadenedPositionalCountDiagnostic(t *testing.T) {

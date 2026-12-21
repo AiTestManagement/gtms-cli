@@ -114,7 +114,7 @@ func TestSourceShape_InvokerNoMathRand(t *testing.T) {
 	content := string(src)
 
 	assert.NotContains(t, content, "math/rand",
-		"invoker.go must not import math/rand — use crypto/rand via id.New()")
+		"invoker.go must not import math/rand -- use crypto/rand via id.New()")
 }
 
 // --- Audit #10: writeFileBlock duplicate guard structure ---
@@ -142,60 +142,14 @@ func TestSourceShape_InvokerPromptVarsIncludesTcIDs(t *testing.T) {
 	assert.Contains(t, content, "TestCaseIDs")
 }
 
-// --- BUG-136: promptVars completeness -- assert the 16-key expected set ---
-
-func TestSourceShape_PromptVarsCompleteness(t *testing.T) {
-	src, err := os.ReadFile("invoker.go")
-	require.NoError(t, err)
-	content := string(src)
-
-	// The 16-key expected set for promptVars. Tier 1 command vars (23 keys)
-	// differ by design -- do NOT conflate (see BUG-136 record).
-	expectedKeys := []string{
-		"artefact_file",
-		"branch",
-		"context",
-		"context_file",
-		"environment",
-		"focus",
-		"framework",
-		"guides",
-		"output_dir",
-		"output_subdir",
-		"reference",
-		"tc_ids",
-		"tc_name",
-		"testcase",
-		"testcase_content",
-		"testcase_file",
-	}
-
-	// Find the promptVars block. It starts with "promptVars := map[string]string{"
-	// and ends with the next standalone "}".
-	startMarker := "promptVars := map[string]string{"
-	startIdx := strings.Index(content, startMarker)
-	require.NotEqual(t, -1, startIdx, "promptVars map not found in invoker.go")
-
-	// Extract from the marker to the closing brace.
-	block := content[startIdx:]
-	closeBrace := strings.Index(block, "\n\t\t}")
-	require.NotEqual(t, -1, closeBrace, "closing brace of promptVars not found")
-	block = block[:closeBrace]
-
-	for _, key := range expectedKeys {
-		quoted := `"` + key + `"`
-		assert.Contains(t, block, quoted,
-			"promptVars map must contain key %s (BUG-136)", key)
-	}
-
-	// Count the number of keys in the map to catch unexpected additions.
-	// Each key appears as a quoted string followed by a colon.
-	keyPattern := regexp.MustCompile(`"([a-z_]+)":\s`)
-	matches := keyPattern.FindAllStringSubmatch(block, -1)
-	assert.Len(t, matches, len(expectedKeys),
-		"promptVars must have exactly %d keys; got %d -- update this test if keys are added intentionally",
-		len(expectedKeys), len(matches))
-}
+// --- BUG-136 / BUG-144: promptVars completeness ---
+//
+// The former TestSourceShape_PromptVarsCompleteness asserted the 16 promptVars keys by
+// string-matching the map literal in invoker.go against a hand-copied list -- itself a
+// seventh copy of the contract (BUG-144). Its guarantee (the prompt surface has exactly the
+// 16 declared placeholders) now lives in varcontract_test.go, bound to the single
+// declaration in varcontract.go: TestVarContract_PromptHasExactly16Placeholders and
+// TestVarContract_PromptSurfaceMatchesDeclaration.
 
 // --- Audit #12 + #19: TestCaseIDs field with 8hex comment ---
 

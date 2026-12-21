@@ -11,6 +11,8 @@ import (
 
 	"github.com/aitestmanagement/gtms-cli/internal/adapter"
 	"github.com/aitestmanagement/gtms-cli/internal/config"
+	"github.com/aitestmanagement/gtms-cli/internal/envlabel"
+	"github.com/aitestmanagement/gtms-cli/internal/evidence"
 	"github.com/aitestmanagement/gtms-cli/internal/execution"
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/link"
@@ -18,6 +20,8 @@ import (
 	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 	"github.com/aitestmanagement/gtms-cli/internal/pipeline"
 	"github.com/aitestmanagement/gtms-cli/internal/result"
+	"github.com/aitestmanagement/gtms-cli/internal/resulttime"
+	"github.com/aitestmanagement/gtms-cli/internal/runlabel"
 	targetpkg "github.com/aitestmanagement/gtms-cli/internal/target"
 	"github.com/aitestmanagement/gtms-cli/internal/task"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
@@ -35,6 +39,9 @@ func newExecuteCmd() *cobra.Command {
 	var failFastFlag bool
 	var recursiveFlag bool
 	var allowStaleFlag bool
+	var runFlag string
+	var reassignRunFlag bool
+	var executedAtFlag string
 	cmd := &cobra.Command{
 		Use:   "execute [test-case-id | folder]",
 		Short: "Execute test cases and record results",
@@ -43,10 +50,16 @@ test cases, GTMS runs the automation artefact produced by 'gtms automate'
 and records the result. For manual test cases, GTMS records the result from
 the primed result file.
 
+A manual result keeps a copy of the result file beside its execution record
+(gtms/execution/task-<id>--<tc-id>.manual-result.yaml). The copy and the
+execution record are saved together: if either cannot be saved, the execute
+fails and records nothing.
+
 Single test case:
   gtms execute tc-a1b2c3d4                          -- adapter comes from the wiring record
   gtms execute tc-a1b2c3d4 --adapter runner-b       -- override with a same-framework adapter
   gtms execute tc-a1b2c3d4 --env staging            -- record staging as the environment label and pass it to the adapter
+  gtms execute tc-a1b2c3d4 --run pr-481             -- record pr-481 as the run label and pass it to the adapter
 
 Folder (bulk mode):
   gtms execute my-feature                      -- execute all test cases in gtms/test/cases/my-feature/
@@ -72,6 +85,12 @@ Adapter execution:
 			cfg := GetConfig()
 			root := GetProjectRoot()
 
+			// ENH-275 Decision 10: refuse --framework agent before anything is written
+			// (covers the single and the bulk path -- both branch below this point).
+			if err := refuseReservedFramework(frameworkFlag); err != nil {
+				return err
+			}
+
 			// Validate: git repo exists and git can be run (ENH-189)
 			if err := requireGitRepo(ctx, root, notARepoHintDefault); err != nil {
 				return err
@@ -85,10 +104,52 @@ Adapter execution:
 			// ENH-125: resolve executed_by once at command entry (flag -> env -> git user.name).
 			executedBy := pipeline.ResolveExecutedBy(ctx, root, executedByFlag)
 
+			// ENH-240: validate --run syntax before anything is written (AC2), and refuse
+			// --reassign-run without --run (AC6b). These apply to both single and bulk.
+			runSet := cmd.Flags().Changed("run")
+			if runSet {
+				if err := runlabel.ValidateName(runFlag); err != nil {
+					output.Errorf(err.Error(), "")
+					return output.AsDisplayed(err)
+				}
+			}
+			// ENH-249: --env has no name grammar (Decision 8), so there is nothing to validate
+			// here; envSet tells the reconciliation whether a value was given at all.
+			envSet := cmd.Flags().Changed("env")
+			if reassignRunFlag && !runSet {
+				msg := "--reassign-run needs --run"
+				output.Errorf(msg, "Name the run to move results to, e.g. --run <name> --reassign-run.")
+				return output.AsDisplayed(errors.New(msg))
+			}
+
+			// ENH-254 (Decision 3 / AC9 / AC10 flag part): validate --executed-at before
+			// anything is written, for both single and bulk. It must be a full RFC3339 time
+			// with a zone and no more than 5 minutes ahead of the command's start; the
+			// accepted value is stored as whole-second UTC "Z" and threaded to every result
+			// the command records.
+			var executedAtNorm string
+			if cmd.Flags().Changed("executed-at") {
+				norm, perr := resulttime.ParseSupplied(executedAtFlag)
+				if perr != nil {
+					// Name the flag the user typed: the shared parser speaks of the
+					// stored field (executed_at), which an adapter author reads.
+					msg := strings.Replace(perr.Error(), "executed_at", "--executed-at", 1)
+					output.Errorf(msg, "Give a full RFC3339 time with a zone, e.g. 2026-11-26T17:07:00Z or 2026-11-26T18:07:00+01:00.")
+					return output.AsDisplayed(errors.New(msg))
+				}
+				normT, _ := time.Parse(time.RFC3339, norm)
+				if !resulttime.WithinAllowance(normT, time.Now()) {
+					msg := fmt.Sprintf("--executed-at %q is more than 5 minutes ahead of now", executedAtFlag)
+					output.Errorf(msg, "Give a full RFC3339 time with a zone that is in the past or no more than 5 minutes ahead, e.g. 2026-11-26T17:07:00Z.")
+					return output.AsDisplayed(errors.New(msg))
+				}
+				executedAtNorm = norm
+			}
+
 			// No argument = run all test cases from root (recursive implied)
 			if len(args) == 0 {
 				recursiveFlag = true
-				return runBulkExecute(cmd, root, "", adapterFlag, environmentFlag, executedBy, frameworkFlag, forceFlag, failFastFlag, recursiveFlag, allowStaleFlag)
+				return runBulkExecute(cmd, root, "", adapterFlag, environmentFlag, executedBy, frameworkFlag, forceFlag, failFastFlag, recursiveFlag, allowStaleFlag, runFlag, runSet, reassignRunFlag, executedAtNorm, envSet)
 			}
 
 			// BUG-167: shared classifier -- preserves folder case, normalises
@@ -111,7 +172,7 @@ Adapter execution:
 			// IsBulkFolder is true and they still enter bulk mode correctly.
 			if res.Kind == targetpkg.KindFolder {
 				if IsBulkFolder(root, res.Target) {
-					return runBulkExecute(cmd, root, res.Target, adapterFlag, environmentFlag, executedBy, frameworkFlag, forceFlag, failFastFlag, recursiveFlag, allowStaleFlag)
+					return runBulkExecute(cmd, root, res.Target, adapterFlag, environmentFlag, executedBy, frameworkFlag, forceFlag, failFastFlag, recursiveFlag, allowStaleFlag, runFlag, runSet, reassignRunFlag, executedAtNorm, envSet)
 				}
 				msg := fmt.Sprintf("Invalid test case ID format: '%s'.", sanitizeForError(res.Target))
 				output.Errorf(msg, "Use format like tc-a1b2c3d4.")
@@ -194,6 +255,10 @@ Adapter execution:
 			var acceptScriptDrift bool
 			var acceptSel wiring.Selection
 			var acceptArtefactAbs string
+			// ENH-263 Decision 12: the hash GTMS had on record and the hash of the file
+			// it ran, carried out to the acceptance notice so it can print
+			// "Hash: <old> -> <new>" beside the line that names the changed file.
+			var acceptOldHash, acceptNewHash string
 
 			// ENH-163: derive the effective adapter name for Mode 3 bypass.
 			// Flag takes precedence; when absent, check defaults.execute.
@@ -205,6 +270,19 @@ Adapter execution:
 			}
 
 			isManualPath := isMode3ExecuteAdapterName(effectiveAdapter)
+
+			// ENH-240 CODEX-002 (cycle 2): --reassign-run applies only to a primed
+			// manual/agent result. Refuse it for an automated (wiring-driven) adapter HERE,
+			// before any wiring bootstrap, drift acceptance or other write -- so a wrong
+			// flag cannot mutate wiring on disk. (resolveSingleExecuteRun repeats this as a
+			// defensive guard, but by then the pending-hash bootstrap and script-drift
+			// acceptance have already run.)
+			if reassignRunFlag && !isManualPath {
+				msg := fmt.Sprintf("--reassign-run cannot be used on %s: it is an automated test with no primed result file to move", target)
+				output.Errorf(msg, "--reassign-run only applies to a manual or agent result that was primed.")
+				return output.AsDisplayed(errors.New(msg))
+			}
+
 			if isManualPath {
 				var rErr error
 				resolved, rErr = adapter.Resolve(cfg, "execute", effectiveAdapter)
@@ -395,6 +473,16 @@ Adapter execution:
 						// then an accepted script-only change, then a refused script
 						// change.
 						switch {
+						case dr.missing:
+							// BUG-224 Part B: the script vanished after the
+							// availability pre-check. Same Draft I and refusal as
+							// the pre-check; availability wins over spec drift.
+							printScriptMissingSingle(target, framework, resolvedArtefact)
+							return output.AsDisplayed(fmt.Errorf("%s was not run because its automation script is missing", target))
+						case dr.unreadable:
+							// BUG-224 Part B: same race, unreadable. Draft J.
+							printScriptUnreadableSingle(target, resolvedArtefact)
+							return output.AsDisplayed(fmt.Errorf("%s was not run because its automation script could not be read", target))
 						case dr.specStale:
 							// Draft A: a changed test case spec (both modes).
 							printSpecChangedSingle(target, framework, dr)
@@ -408,6 +496,8 @@ Adapter execution:
 							acceptScriptDrift = true
 							acceptSel = wiringSel
 							acceptArtefactAbs = absArtefact
+							acceptOldHash = dr.expectedArtefactHash
+							acceptNewHash = dr.currentArtefactHash
 						default:
 							// Draft B: a changed automation script under
 							// execute.on-script-change: refuse.
@@ -473,16 +563,40 @@ Adapter execution:
 				// REV-232 CODEX-002: the invocation carries the exact hash the
 				// wiring now records, not the pre-acceptance preflight hash.
 				artefactHash = acceptedHash
+				// ENH-263 / REV-391 CODEX-003: the Hash line shows the hash actually
+				// written to the link record (acceptedHash), not the preflight one.
+				acceptNewHash = acceptedHash
 				runExecuteTestHook("post-accept")
 				// REV-232 DCODEX-002: the invocation must carry the hash of the
 				// script it runs. If the script changed again since acceptance,
 				// refuse without invoking and without updating wiring again.
 				if cerr := link.ConfirmAcceptedArtefact(acceptArtefactAbs, acceptedHash); cerr != nil {
 					// ENH-222 Draft H: the script changed again while GTMS was
-					// preparing the test; name the file already updated.
-					printChangedAgainSingle(target, framework, acceptScriptRel, acceptWiringRel)
+					// preparing the test; name the file already updated. ENH-263 / REV-391
+					// CODEX-003: the link record WAS updated to acceptedHash, so the Hash
+					// line is printed on this exit too.
+					printChangedAgainSingle(target, framework, acceptScriptRel, acceptWiringRel, acceptOldHash, acceptNewHash)
 					return output.AsDisplayed(fmt.Errorf("%s was not run because %s changed again", target, acceptScriptRel))
 				}
+			}
+
+			// ENH-249 Decision 4 (CLAUDE-001): reconcile --env against the result file's
+			// environment BEFORE the run reconcile, because --reassign-run rewrites the file's
+			// run: line. Refusing the environment mismatch first guarantees a mismatched --env
+			// leaves the result file's bytes unchanged. A refusal here is before any task,
+			// handoff, execution record or run rewrite (tc-7db7941e).
+			effectiveEnv, envResolveErr := resolveSingleExecuteEnv(root, target, isManualPath, envSet, environmentFlag)
+			if envResolveErr != nil {
+				return envResolveErr // already displayed
+			}
+
+			// ENH-240: resolve the effective run name. On the manual path this reconciles
+			// --run with the run: line in the primed result file (Decision 3) and, under
+			// --reassign-run, rewrites that line. A refusal here is before any task,
+			// handoff or execution record is written.
+			effectiveRun, runResolveErr := resolveSingleExecuteRun(root, target, isManualPath, runSet, reassignRunFlag, runFlag)
+			if runResolveErr != nil {
+				return runResolveErr // already displayed
 			}
 
 			// Invoke adapter with the wiring-resolved artefact / framework.
@@ -490,10 +604,13 @@ Adapter execution:
 				Owner:        owner,
 				Adapter:      resolved.Name,
 				ArtefactFile: resolvedArtefact,
-				Environment:  environmentFlag,
+				Environment:  effectiveEnv,
 				ExecutedBy:   executedBy,
 				ArtefactHash: artefactHash,
 				Framework:    framework,
+				Run:          effectiveRun,
+				ReassignRun:  reassignRunFlag,
+				ExecutedAt:   executedAtNorm, // ENH-254: validated whole-second UTC Z, or "" when not given
 			}
 
 			// Start spinner for sync adapters
@@ -503,7 +620,7 @@ Adapter execution:
 				spinner.Start()
 			}
 
-			result, err := adapter.InvokeWithRoot(ctx, root, cfg, resolved, target, flags)
+			result, err := invokeExecuteAdapter(ctx, root, cfg, resolved, target, flags)
 
 			// Stop spinner BEFORE any output
 			if spinner != nil {
@@ -517,14 +634,20 @@ Adapter execution:
 			if acceptScriptDrift {
 				if started {
 					// Draft D: accepted and ran (only after dispatch is proven).
-					printAcceptedRanSingle(acceptScriptRel, target, acceptWiringRel)
+					printAcceptedRanSingle(acceptScriptRel, target, acceptWiringRel, acceptOldHash, acceptNewHash)
 				} else {
 					// Draft E: accepted but the test could not start.
 					reason := "the adapter could not be started"
 					if err != nil {
 						reason = err.Error()
 					}
-					printAcceptedCouldNotStartSingle(acceptScriptRel, target, reason, acceptWiringRel)
+					printAcceptedCouldNotStartSingle(acceptScriptRel, target, reason, acceptWiringRel, acceptOldHash, acceptNewHash)
+					// BUG-224 Part A: "not started" must never exit 0, even if the
+					// invoker returned no error. Draft E has already printed the
+					// message, so the substitute error is marked displayed.
+					if err == nil {
+						err = output.AsDisplayed(fmt.Errorf("%s was not run because the adapter could not be started", target))
+					}
 					return err
 				}
 			}
@@ -549,29 +672,190 @@ Adapter execution:
 			// Format output
 			formatExecuteOutput(result)
 
-			// ENH-130: status: error = adapter/infrastructure failure -> non-zero exit.
-			// status: complete (any result) = clean adapter run -> exit 0.
-			if result.Status == "error" {
-				return output.AsDisplayed(fmt.Errorf("task failed: %s", result.Summary))
-			}
-
-			return nil
+			// BUG-226: exit non-zero for an adapter failure (status: error) and for
+			// a clean run whose test failed or errored; pass and skip exit 0.
+			return singleExecuteExitError(result)
 		},
 	}
 
 	cmd.Flags().StringVar(&adapterFlag, "adapter", "", "Adapter to use (same-framework override or Mode 3 prime-path selection)")
-	cmd.Flags().StringVar(&environmentFlag, "env", "", "Environment label recorded and passed to the adapter; GTMS does not route on it")
+	cmd.Flags().StringVar(&environmentFlag, "env", "", "Environment label recorded on the run and the execution record, and passed to the adapter; GTMS does not route on it. The value is committed to a file, so it must not hold a secret.")
 	cmd.Flags().StringVar(&executedByFlag, "executed-by", "", "Identity to record on the executed_by field (defaults to GTMS_EXECUTED_BY, then git user.name)")
 	cmd.Flags().StringVar(&frameworkFlag, "framework", "", "Framework to select among a TC's wiring records")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Re-run already-passing test cases in bulk mode (change checks still apply; an automated test case with an active execute task is still skipped; manual and agent execution unchanged)")
 	cmd.Flags().BoolVar(&failFastFlag, "fail-fast", false, "Stop on first failure or error in bulk mode")
 	cmd.Flags().BoolVarP(&recursiveFlag, "recursive", "r", false, "Include test cases from subdirectories")
 	cmd.Flags().BoolVar(&allowStaleFlag, "allow-stale", false, "Bypass the spec and script change checks for this run only (accepts no change for later runs and does NOT update wiring)")
+	cmd.Flags().StringVar(&runFlag, "run", "", "Run label to record and pass to the adapter; in a bulk execute it also decides which prior passes count as already passing (lower-case letters, digits, dot, hyphen, underscore; 1-64 chars)")
+	cmd.Flags().BoolVar(&reassignRunFlag, "reassign-run", false, "With --run, move a primed manual/agent result to the named run by rewriting its run: line (refused on an automated test and without --run)")
+	cmd.Flags().StringVar(&executedAtFlag, "executed-at", "", "Record this as the time the test ran (a full RFC3339 time with a zone, e.g. 2026-11-26T17:07:00Z); GTMS still records its own time separately. Stored in UTC. Past times are allowed; a time more than 5 minutes ahead is refused. A Tier 2 adapter's own executed_at wins over this flag.")
 
 	// Add execute status subcommand
 	cmd.AddCommand(newExecuteStatusCmd())
 
 	return cmd
+}
+
+// resolveSingleExecuteRun resolves the effective run name for a single execute (ENH-240
+// Decision 3). For an automated test there is no result file, so --reassign-run is
+// refused (AC6e) and the effective name is the flag value. For a manual/agent test it
+// reads the primed result file's run: value, reconciles it with --run, and -- under
+// --reassign-run -- rewrites the file's run: line, printing one line per moved file.
+// Every refusal prints its own message and returns a displayed error, before any task,
+// handoff or execution record is written.
+func resolveSingleExecuteRun(root, target string, isManual, runSet, reassign bool, runFlag string) (string, error) {
+	if !isManual {
+		if reassign {
+			msg := fmt.Sprintf("--reassign-run cannot be used on %s: it is an automated test with no primed result file to move", target)
+			output.Errorf(msg, "--reassign-run only applies to a manual or agent result that was primed.")
+			return "", output.AsDisplayed(errors.New(msg))
+		}
+		return runFlag, nil
+	}
+
+	resultPath := manualResultFilePath(root, target)
+	fileName, hasName, cErr := runlabel.ClassifyFileRun(resultPath)
+	fileValid := cErr == nil
+	if cErr != nil {
+		if runlabel.IsFileRunError(cErr) {
+			// A VALID result file whose run: value is not a valid run name (a
+			// number/date/yes-no, rule-breaking text, a list/mapping, or a duplicate run
+			// key): refuse before anything is written.
+			output.Errorf(cErr.Error(), "")
+			return "", output.AsDisplayed(cErr)
+		}
+		// A missing, unreadable or MALFORMED result file is not a run refusal (CLAUDE-001
+		// / #7): fall through with no file run name so the manual-execute adapter reports
+		// the file as it does today. The flag (if any) becomes the effective name.
+		fileName, hasName = "", false
+	}
+
+	// BUG-249 Decision 3: only a valid YAML file with no run: line may trigger the
+	// lost-line refusal, so consult the latest completed prime only when fileValid. A
+	// missing/malformed file keeps today's fall-through (Decision 8).
+	var primedRun string
+	var primedKnown bool
+	if fileValid {
+		primedRun, primedKnown = task.LatestCompletePrimeRun(root, target)
+	}
+
+	effective, needRewrite, refusal, lost := runlabel.ReconcileExecuteRunWithPrime(runFlag, runSet, fileName, hasName, reassign, primedRun, primedKnown)
+	if lost != nil {
+		// BUG-249 Decision 3: primed under a run, result file lost its run: line, no --run.
+		msg := fmt.Sprintf("%s was primed for run %q, but its result file no longer has its run: line.", target, lost.PrimedRun)
+		hint := fmt.Sprintf("Pass --run %s to record it under that run.", lost.PrimedRun)
+		output.Errorf(msg, hint)
+		return "", output.AsDisplayed(errors.New(msg))
+	}
+	if refusal != nil {
+		// The message line is the same for an intact file and a lost-line file (a spec
+		// pins it). Only the hint differs: the intact-file hint points at the file's run:
+		// line, which a lost-line file no longer has (BUG-249 CLAUDE-001).
+		msg := fmt.Sprintf("%s was primed for run %q, but --run %q was given.", target, refusal.FileRun, refusal.FlagRun)
+		var hint string
+		if refusal.LineGone {
+			hint = fmt.Sprintf("Pass --run %s to record it under %q, or re-run with --reassign-run to record it under %q.",
+				refusal.FileRun, refusal.FileRun, refusal.FlagRun)
+		} else {
+			hint = fmt.Sprintf("Leave --run off to record it under %q; or change the run: line in %s to %q; or re-run with --reassign-run to have GTMS make that change.",
+				refusal.FileRun, filepath.ToSlash(manualResultFileRel(target)), refusal.FlagRun)
+		}
+		output.Errorf(msg, hint)
+		return "", output.AsDisplayed(errors.New(msg))
+	}
+	// BUG-263 Decision 8: the run: line has been checked as today (the refusals
+	// above); now the new shape check runs, and only then -- below -- is the run:
+	// line rewritten. A refused file is therefore never changed (AC7), even when
+	// --reassign-run would otherwise rewrite it. The refusal is before any task,
+	// handoff or execution record too (Decision 2).
+	if headline, note, refused := newShapeFaultForExecute(target, resultPath); refused {
+		output.Errorf(headline, note)
+		return "", output.AsDisplayed(errors.New(headline))
+	}
+
+	if needRewrite {
+		if wErr := runlabel.WriteRunLine(resultPath, effective); wErr != nil {
+			msg := fmt.Sprintf("could not move %s to run %q: %v", target, effective, wErr)
+			output.Errorf(msg, "")
+			return "", output.AsDisplayed(errors.New(msg))
+		}
+		// BUG-249 CLAUDE-002: when the file had no run: line, the move is FROM the primed
+		// run GTMS saw, not from "" (fileName is empty for a lost-line file).
+		fromRun := fileName
+		if !hasName {
+			fromRun = primedRun
+		}
+		fmt.Printf("  Moved %s from run %q to %q\n", filepath.Base(resultPath), fromRun, effective)
+	}
+	return effective, nil
+}
+
+// resolveSingleExecuteEnv resolves the effective environment for a single execute (ENH-249
+// Decision 4). For an automated test there is no result file, so the effective value is the
+// flag value. For a manual/agent test it reads the primed result file's environment: value,
+// reconciles it with --env, and refuses -- before any task, handoff or execution record is
+// written -- when the two disagree (tc-7db7941e). A result-file environment that is not text
+// is refused naming the file (tc-b485d90b); a missing/unreadable/malformed file falls through
+// with no file environment (Decision 5 difference from run: a lost line is never refused).
+func resolveSingleExecuteEnv(root, target string, isManual, envSet bool, envFlag string) (string, error) {
+	if !isManual {
+		return envFlag, nil
+	}
+	resultPath := manualResultFilePath(root, target)
+	fileEnv, fileHas, cErr := envlabel.ClassifyFileEnv(resultPath)
+	if cErr != nil {
+		if envlabel.IsFileEnvError(cErr) {
+			output.Errorf(cErr.Error(), "")
+			return "", output.AsDisplayed(cErr)
+		}
+		// Missing, unreadable, malformed or a non-regular leaf: not an env refusal. Fall
+		// through with no file environment so the adapter reports a broken file as today.
+		fileEnv, fileHas = "", false
+	}
+	effective, mismatch := envlabel.ReconcileExecuteEnv(envFlag, envSet, fileEnv, fileHas)
+	if mismatch != nil {
+		// CODEX-002: the environment has no character rule, so a value may carry a newline,
+		// tab or escape code. Render both values through the control-character sanitiser before
+		// they reach the terminal, so a hostile value cannot forge a line or send control codes.
+		// A simple value (staging/prod) is unchanged, so the hint still reads --force --env prod.
+		safeFile := pathsafe.SanitizeControlChars(mismatch.FileEnv)
+		safeFlag := pathsafe.SanitizeControlChars(mismatch.FlagEnv)
+		msg := fmt.Sprintf("%s was primed for environment %q, but --env %q was given.", target, safeFile, safeFlag)
+		hint := fmt.Sprintf("Leave --env off to record it under %q, or prime again with --force --env %s. (The environment is set in the contract block of %s.)",
+			safeFile, safeFlag, filepath.ToSlash(manualResultFileRel(target)))
+		output.Errorf(msg, hint)
+		return "", output.AsDisplayed(errors.New(msg))
+	}
+	return effective, nil
+}
+
+// newShapeFaultForExecute checks the manual result file for a BUG-263 shape fault
+// in executed_by, skip_reason, defect or steps. It gates first (Decision 8): a
+// file that is missing, unparseable or fails one of the four contract checks is
+// NOT eligible and keeps its existing handling, so this returns refused=false.
+// When a fault is found it returns the headline "<rel>: <field clause>" and, for
+// a fault anywhere in steps, the fixed "Each step needs ..." line (Decision 5).
+// The messages never contain the word "copy".
+func newShapeFaultForExecute(target, resultPath string) (headline, stepNote string, refused bool) {
+	data, ok := adapter.EligibleForShapeCheck(resultPath, target, "manual")
+	if !ok {
+		return "", "", false
+	}
+	f, err := evidence.InspectResultShape(data)
+	if err != nil || f == nil {
+		return "", "", false
+	}
+	return filepath.ToSlash(manualResultFileRel(target)) + ": " + f.Detail(), f.StepNote(), true
+}
+
+// manualResultFilePath returns the absolute path of a test case's manual result file.
+func manualResultFilePath(root, target string) string {
+	return filepath.Join(root, layout.Current().Manual, "records", target+"--manual.result.yaml")
+}
+
+// manualResultFileRel returns the project-relative path of a test case's manual result file.
+func manualResultFileRel(target string) string {
+	return filepath.Join(layout.Current().Manual, "records", target+"--manual.result.yaml")
 }
 
 // bootstrapPendingWiring performs the one-way pending -> <real hash>
@@ -792,27 +1076,47 @@ func printScriptUnreadableSingle(tcID, scriptRel string) {
 }
 
 // printAcceptedRanSingle is Draft D: default mode, script change accepted and the
-// test actually started. Printed only after dispatch is proven.
-func printAcceptedRanSingle(scriptRel, tcID, wiringRel string) {
+// test actually started. Printed only after dispatch is proven. ENH-263 Decision 12:
+// the Hash line follows directly after the line naming the changed file.
+func printAcceptedRanSingle(scriptRel, tcID, wiringRel, oldHash, newHash string) {
 	fmt.Fprintf(os.Stderr, "Script changed: %s\n", filepath.ToSlash(scriptRel))
+	printAcceptedHashLine(oldHash, newHash)
 	fmt.Fprintf(os.Stderr, "GTMS accepted the change and ran %s.\n\n", tcID)
 	fmt.Fprintln(os.Stderr, "File updated:")
 	fmt.Fprintf(os.Stderr, "%s\n", filepath.ToSlash(wiringRel))
 }
 
 // printAcceptedCouldNotStartSingle is Draft E: the script change was accepted but
-// the test could not start. Never uses the successful "ran" form.
-func printAcceptedCouldNotStartSingle(scriptRel, tcID, reason, wiringRel string) {
+// the test could not start. Never uses the successful "ran" form. ENH-263 Decision
+// 12: the hashes are printed whenever the link record was updated, also when the
+// adapter then could not be started.
+func printAcceptedCouldNotStartSingle(scriptRel, tcID, reason, wiringRel, oldHash, newHash string) {
 	fmt.Fprintf(os.Stderr, "Script change accepted: %s\n", filepath.ToSlash(scriptRel))
+	printAcceptedHashLine(oldHash, newHash)
 	fmt.Fprintf(os.Stderr, "GTMS could not start %s: %s\n\n", tcID, reason)
 	fmt.Fprintln(os.Stderr, "File updated:")
 	fmt.Fprintf(os.Stderr, "%s\n", filepath.ToSlash(wiringRel))
 }
 
+// printAcceptedHashLine prints the ENH-263 Decision 12 hash line
+// "Hash: <old> -> <new>" (the hash GTMS had on record, then the hash of the file it
+// ran). It is printed only when both hashes are known, so a path that did not update
+// the link record prints nothing.
+func printAcceptedHashLine(oldHash, newHash string) {
+	if oldHash == "" || newHash == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Hash: %s -> %s\n", oldHash, newHash)
+}
+
 // printChangedAgainSingle is Draft H: the script changed again after acceptance
-// while GTMS was preparing the test. The retry keeps the run's --framework.
-func printChangedAgainSingle(tcID, framework, scriptRel, wiringRel string) {
-	fmt.Fprintf(os.Stderr, "%s was not run because %s changed again while GTMS was preparing the test.\n\n", tcID, filepath.ToSlash(scriptRel))
+// while GTMS was preparing the test. The retry keeps the run's --framework. ENH-263 /
+// REV-391 CODEX-003: the link record was already updated to the accepted hash, so the
+// Hash line is printed here too, directly after the line naming the changed file.
+func printChangedAgainSingle(tcID, framework, scriptRel, wiringRel, oldHash, newHash string) {
+	fmt.Fprintf(os.Stderr, "%s was not run because %s changed again while GTMS was preparing the test.\n", tcID, filepath.ToSlash(scriptRel))
+	printAcceptedHashLine(oldHash, newHash)
+	fmt.Fprintln(os.Stderr)
 	fmt.Fprintln(os.Stderr, "File updated before the script changed again:")
 	fmt.Fprintf(os.Stderr, "%s\n\n", filepath.ToSlash(wiringRel))
 	fmt.Fprintln(os.Stderr, "Finish editing the script, then retry:")
@@ -870,6 +1174,12 @@ func printDriftFingerprintsVerbose(dr wiringDrift) {
 // it) so tests can model a concurrent script or wiring edit in those windows.
 // Always nil in production.
 var executeTestHook func(stage string)
+
+// invokeExecuteAdapter is the adapter invocation used by single and bulk
+// execute. It is a variable only so tests can return a "not started" outcome
+// the real invoker never produces (BUG-224 Part A). Production value is
+// adapter.InvokeWithRoot.
+var invokeExecuteAdapter = adapter.InvokeWithRoot
 
 func runExecuteTestHook(stage string) {
 	if executeTestHook != nil {
@@ -1027,6 +1337,16 @@ func printIndentedDetail(w *os.File, text string) {
 	}
 }
 
+// lostLineEntry records one BUG-249 folder refusal of a test case whose result file lost
+// its run: line. primedRun is the run GTMS saw it was primed for. flagRun is empty for
+// case 4 (no --run given) and the mismatching run for case 6 (--run named a different run);
+// the summary hint differs between the two.
+type lostLineEntry struct {
+	tcID      string
+	primedRun string
+	flagRun   string
+}
+
 // runBulkExecute handles the bulk (folder) path for the execute command.
 //
 // CON-023 / ENH-145 / ENH-146 / ENH-163:
@@ -1038,7 +1358,7 @@ func printIndentedDetail(w *os.File, text string) {
 //     record (filtered by --framework or by single-match shortcut), check
 //     hash currency (skip on drift unless --allow-stale), then invoke
 //     through the wiring's adapter + framework + artefact path.
-func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag, environmentFlag, executedBy, frameworkFlag string, force, failFast, recursive, allowStale bool) error {
+func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag, environmentFlag, executedBy, frameworkFlag string, force, failFast, recursive, allowStale bool, runName string, runSet, reassign bool, executedAt string, envSet bool) error {
 	ctx := cmd.Context()
 	cfg := GetConfig()
 
@@ -1144,6 +1464,15 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 		}
 	}
 
+	// ENH-240 (AC6e): --reassign-run only means something for a primed manual/agent
+	// result. On an automated bulk (a wiring-driven path) there is no result file to
+	// move, so the switch is refused for the whole run before any test case is processed.
+	if reassign && !isManualPath {
+		msg := "--reassign-run cannot be used on an automated bulk execute"
+		output.Errorf(msg, "--reassign-run only applies to manual or agent results that were primed. Drop it, or use the manual execute adapter.")
+		return output.AsDisplayed(errors.New(msg))
+	}
+
 	total := len(owners)
 	recursiveLabel := ""
 	if recursive {
@@ -1164,9 +1493,27 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 
 	passed := 0
 	skipped := 0
-	notRun := 0 // BUG-200: refusals (not run) -- non-zero exit, do NOT stop --fail-fast
-	failed := 0 // assertion failures (ENH-130: result.Result == "fail")
+	notRun := 0  // BUG-200: refusals (not run) -- non-zero exit, do NOT stop --fail-fast
+	failed := 0  // assertion failures (ENH-130: result.Result == "fail")
 	errored := 0 // infrastructure errors (result.Status == "error" or result.Result == "error")
+	// ENH-240 (AC6c): test cases refused because they were primed for a different run.
+	// Listed at the end with a mention of --reassign-run; each is counted as "not run".
+	var refusedRuns []string
+	// BUG-249 (Decision 5): test cases refused because the result file lost its run: line
+	// while a completed prime under a run is known. Listed at the end with the --run to
+	// give; each is counted as "not run".
+	var refusedLostLine []lostLineEntry
+	// ENH-249 (Decision 6): test cases refused because the result file names a different
+	// environment than --env. Listed at the end (no --reassign-env exists); each is "not run".
+	var refusedEnvs []string
+
+	// BUG-249 CLAUDE-003: on the manual path, read gtms/tasks/complete/ ONCE for the whole
+	// folder and look each test case up in the map, instead of scanning the directory once
+	// per test case. Nil on the non-manual path (never consulted there).
+	var primeRuns map[string]string
+	if isManualPath {
+		primeRuns = task.CompletedPrimeRuns(root)
+	}
 
 	for i, owner := range owners {
 		tcID := owner.ID()
@@ -1181,6 +1528,9 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 		// start) once the start signal is known.
 		acceptScriptDrift := false
 		var acceptScriptRel, acceptWiringRel string
+		// ENH-263 Decision 12: the recorded and run hashes for this test case's
+		// accepted change, carried to the grouped acceptance notice.
+		var acceptOldHash, acceptNewHash string
 
 		if isManualPath {
 			resolved = manualResolved
@@ -1391,6 +1741,8 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 						continue
 					case dr.scriptOnly() && cfg.OnScriptChange() == config.OnScriptChangeAccept:
 						acceptScriptDrift = true
+						acceptOldHash = dr.expectedArtefactHash
+						acceptNewHash = dr.currentArtefactHash
 					default:
 						// Script change in refuse mode: Draft C grouped refusal.
 						notRun++
@@ -1423,7 +1775,7 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 				// CON-023 reads "is it stale?" off wiring; we already passed that
 				// gate above, so any prior pass is against the current content
 				// and a re-run would be wasted work.
-				if reason := shouldSkipExecute(root, tcID, resolved, framework, passCandidates[tcID]); reason != "" {
+				if reason := shouldSkipExecute(root, tcID, resolved, framework, runName, passCandidates[tcID]); reason != "" {
 					skipped++
 					fmt.Fprintf(os.Stderr, "  %s %-16s skipped (%s)  (%d/%d)\n",
 						skipIcon(reason), tcID, reason, idx, total)
@@ -1461,8 +1813,10 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 					continue
 				}
 				// REV-232 CODEX-002: carry the exact accepted hash; no second
-				// hash of the script after acceptance.
+				// hash of the script after acceptance. ENH-263 / REV-391 CODEX-003:
+				// the Hash line shows the hash actually written to the link record.
 				artefactHash = acceptedHash
+				acceptNewHash = acceptedHash
 				runExecuteTestHook("post-accept")
 				// REV-232 DCODEX-002: same invocation-time hash check as the
 				// single path; refuse this test case, do not re-accept.
@@ -1471,7 +1825,9 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 					errored++
 					fmt.Fprintf(os.Stderr, "  %s %-16s error: script changed again after acceptance; retry  (%d/%d)\n",
 						output.IconError, tcID, idx, total)
-					printChangedAgainSingle(tcID, framework, acceptScriptRel, acceptWiringRel)
+					// ENH-263 / REV-391 CODEX-003: the link record WAS updated, so the
+					// Hash line prints on this exit too.
+					printChangedAgainSingle(tcID, framework, acceptScriptRel, acceptWiringRel, acceptOldHash, acceptNewHash)
 					if failFast {
 						break
 					}
@@ -1488,14 +1844,140 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 		// adapters and manual execution could not compute its current test-case
 		// hash. Bulk and single-TC execution gave different, incorrect adapter
 		// contracts for the same test case (ADR-024 s5).
+		// ENH-240: resolve this test case's effective run name. On the manual path,
+		// reconcile --run with the result file's run: line. A mismatch without
+		// --reassign-run (or an invalid run: value in the file) is counted as "not run",
+		// listed at the end, and does NOT stop --fail-fast (AC6c/AC6d); nothing is
+		// written for it. With --reassign-run the file's run: line is rewritten.
+		effectiveRun := runName
+		effectiveEnv := environmentFlag
+		if isManualPath {
+			rp := manualResultFilePath(root, tcID)
+			fileName, hasName, cErr := runlabel.ClassifyFileRun(rp)
+			fileValid := cErr == nil
+			if cErr != nil {
+				if runlabel.IsFileRunError(cErr) {
+					// A valid result file whose run value is invalid: refused (not run),
+					// but NOT a "primed for a different run" mismatch -- reported on its own
+					// line and kept out of the mismatch list (CLAUDE-001 / #7).
+					notRun++
+					fmt.Fprintf(os.Stderr, "  %s %-16s not run: %s  (%d/%d)\n",
+						output.IconWarning, tcID, firstLine(cErr.Error()), idx, total)
+					continue
+				}
+				// Missing, unreadable or malformed file: fall through with no file run name
+				// so the adapter reports it as it does today.
+				fileName, hasName = "", false
+			}
+			// BUG-249 Decision 3: a valid file with no run: line consults the latest
+			// completed prime; a missing/malformed file keeps today's fall-through. The
+			// prime map was built once for the whole folder (CLAUDE-003).
+			var primedRun string
+			var primedKnown bool
+			if fileValid {
+				if r, present := primeRuns[tcID]; present && r != "" {
+					primedRun, primedKnown = r, true
+				}
+			}
+			eff, needRewrite, refusal, lost := runlabel.ReconcileExecuteRunWithPrime(runName, runSet, fileName, hasName, reassign, primedRun, primedKnown)
+			if lost != nil {
+				// BUG-249 Decision 5: a file that lost its run: line is counted "not run",
+				// named at the end with the --run to give, and does NOT trip --fail-fast.
+				notRun++
+				refusedLostLine = append(refusedLostLine, lostLineEntry{tcID: tcID, primedRun: lost.PrimedRun})
+				fmt.Fprintf(os.Stderr, "  %s %-16s not run: primed for run %q  (%d/%d)\n",
+					output.IconWarning, tcID, lost.PrimedRun, idx, total)
+				continue
+			}
+			if refusal != nil {
+				notRun++
+				if refusal.LineGone {
+					// Case 6 in a folder: the file lost its run: line and --run names a
+					// different run. Its summary gets the lost-line hint, not the
+					// reassign-or-drop-flag hint (BUG-249 CLAUDE-001).
+					refusedLostLine = append(refusedLostLine, lostLineEntry{tcID: tcID, primedRun: refusal.FileRun, flagRun: refusal.FlagRun})
+				} else {
+					refusedRuns = append(refusedRuns, tcID) // real intact-file mismatch
+				}
+				fmt.Fprintf(os.Stderr, "  %s %-16s not run: primed for run %q, not %q  (%d/%d)\n",
+					output.IconWarning, tcID, refusal.FileRun, refusal.FlagRun, idx, total)
+				continue
+			}
+			// ENH-249 Decision 4/6 (CLAUDE-001): reconcile --env BEFORE the --reassign-run
+			// rewrite below, so a mismatched --env (or a non-text file value) leaves the result
+			// file's bytes unchanged. A non-text value, or a --env that disagrees with the
+			// file's value, is counted "not run", listed at the end, and does NOT stop
+			// --fail-fast; a lost line is never refused (Decision 5 / tc-9c21b9f5).
+			fileEnv, fileHas, envErr := envlabel.ClassifyFileEnv(rp)
+			if envErr != nil {
+				if envlabel.IsFileEnvError(envErr) {
+					notRun++
+					fmt.Fprintf(os.Stderr, "  %s %-16s not run: %s  (%d/%d)\n",
+						output.IconWarning, tcID, firstLine(envErr.Error()), idx, total)
+					continue
+				}
+				fileEnv, fileHas = "", false
+			}
+			envEff, envMismatch := envlabel.ReconcileExecuteEnv(environmentFlag, envSet, fileEnv, fileHas)
+			if envMismatch != nil {
+				notRun++
+				refusedEnvs = append(refusedEnvs, tcID)
+				// CODEX-002: sanitise the displayed values; a hostile environment cannot forge
+				// a line or drive the terminal. A simple value is unchanged.
+				fmt.Fprintf(os.Stderr, "  %s %-16s not run: primed for environment %q, not %q  (%d/%d)\n",
+					output.IconWarning, tcID, pathsafe.SanitizeControlChars(envMismatch.FileEnv), pathsafe.SanitizeControlChars(envMismatch.FlagEnv), idx, total)
+				continue
+			}
+
+			// BUG-263 Decision 3 / Decision 8: the faulty result file is left out and
+			// named, after the run and environment refusals above and BEFORE the
+			// --reassign-run rewrite below, so a refused file is never rewritten (AC7).
+			// It is counted "not run" (not an error) and does NOT stop --fail-fast; the
+			// others run and the folder exit code is non-zero. This mirrors a lost run:
+			// line (Decision 3).
+			if headline, note, refused := newShapeFaultForExecute(tcID, rp); refused {
+				notRun++
+				fmt.Fprintf(os.Stderr, "  %s %-16s not run: %s  (%d/%d)\n",
+					output.IconWarning, tcID, headline, idx, total)
+				if note != "" {
+					fmt.Fprintf(os.Stderr, "      %s\n", note)
+				}
+				continue
+			}
+
+			// The only result-file write on this manual path: --reassign-run moves the run:
+			// line. Reached only after BOTH the run and the environment reconciles passed, so a
+			// refused environment never rewrites the file (CLAUDE-001).
+			if needRewrite {
+				if wErr := runlabel.WriteRunLine(rp, eff); wErr != nil {
+					notRun++
+					fmt.Fprintf(os.Stderr, "  %s %-16s not run: could not move to run %q: %v  (%d/%d)\n",
+						output.IconWarning, tcID, eff, wErr, idx, total)
+					continue
+				}
+				// BUG-249 CLAUDE-002: name the primed run as the "from" when the file had
+				// no run: line (fileName is empty there).
+				fromRun := fileName
+				if !hasName {
+					fromRun = primedRun
+				}
+				fmt.Printf("  Moved %s from run %q to %q\n", filepath.Base(rp), fromRun, eff)
+			}
+			effectiveRun = eff
+			effectiveEnv = envEff
+		}
+
 		flags := adapter.CommandFlags{
 			Owner:        owner,
 			Adapter:      resolved.Name,
 			ArtefactFile: resolvedArtefact,
-			Environment:  environmentFlag,
+			Environment:  effectiveEnv,
 			ExecutedBy:   executedBy,
 			ArtefactHash: artefactHash,
 			Framework:    framework,
+			Run:          effectiveRun,
+			ReassignRun:  reassign,
+			ExecutedAt:   executedAt, // ENH-254: validated whole-second UTC Z, applied to every result the bulk run records
 		}
 
 		// Progress indicator instead of spinner (TTY only -- \r doesn't work in pipes)
@@ -1504,7 +1986,7 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 				output.IconInProgress, tcID, idx, total)
 		}
 
-		result, invokeErr := adapter.InvokeWithRoot(ctx, root, cfg, resolved, tcID, flags)
+		result, invokeErr := invokeExecuteAdapter(ctx, root, cfg, resolved, tcID, flags)
 
 		// ENH-222: read the structured start signal before classification, so an
 		// accepted change is reported as "ran" (Draft D2) once dispatch is proven
@@ -1516,7 +1998,7 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 			if invokeErr != nil {
 				reason = invokeErr.Error()
 			}
-			bg.addAccepted(tcID, acceptScriptRel, acceptWiringRel, started, reason)
+			bg.addAccepted(tcID, acceptScriptRel, acceptWiringRel, started, reason, acceptOldHash, acceptNewHash)
 		}
 		// ENH-222 Draft G: --allow-stale prints the "Ran ..." line only for a
 		// test case that actually started.
@@ -1547,6 +2029,22 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 						fmt.Fprintf(os.Stderr, "    %s\n", trimmed)
 					}
 				}
+			}
+			if failFast {
+				break
+			}
+			continue
+		}
+
+		// BUG-224 Part A: an accepted run reported as not started (with no
+		// error, since invokeErr was handled above) is an error whatever result
+		// accompanies it -- never a pass. Placed before the result classification.
+		if acceptScriptDrift && !started {
+			errored++
+			fmt.Fprintf(os.Stderr, "  %s %-16s error: the adapter could not be started  (%d/%d)\n",
+				output.IconError, tcID, idx, total)
+			if result != nil {
+				renderBulkContractWarnings(result.Warnings)
 			}
 			if failFast {
 				break
@@ -1618,6 +2116,43 @@ func runBulkExecute(cmd *cobra.Command, root string, folder string, adapterFlag,
 	// before the summary.
 	bg.emit()
 
+	// ENH-240 (AC6c): list the test cases refused because they were primed for a
+	// different run, and point at --reassign-run. Each was counted as "not run".
+	if len(refusedRuns) > 0 {
+		fmt.Fprintf(os.Stderr, "\n  %d test case(s) were primed for a different run and not run under %q:\n", len(refusedRuns), runName)
+		for _, tcID := range refusedRuns {
+			fmt.Fprintf(os.Stderr, "    %s\n", tcID)
+		}
+		fmt.Fprintln(os.Stderr, "  Re-run with --reassign-run to move them to this run, or execute them without --run.")
+	}
+
+	// BUG-249 (Decision 5): list the test cases whose result file lost its run: line, with
+	// the --run to give. Each was counted as "not run".
+	if len(refusedLostLine) > 0 {
+		fmt.Fprintf(os.Stderr, "\n  %d test case(s) had lost their run: line and were not run:\n", len(refusedLostLine))
+		for _, e := range refusedLostLine {
+			if e.flagRun == "" {
+				fmt.Fprintf(os.Stderr, "    %s -- pass --run %s to record it under that run.\n", e.tcID, e.primedRun)
+			} else {
+				// Case 6: --run named a different run (BUG-249 CLAUDE-001).
+				fmt.Fprintf(os.Stderr, "    %s -- pass --run %s to record it under %q, or re-run with --reassign-run to record it under %q.\n",
+					e.tcID, e.primedRun, e.primedRun, e.flagRun)
+			}
+		}
+	}
+
+	// ENH-249 (Decision 6): list the test cases refused because the result file names a
+	// different environment than --env. There is no switch to move results (no
+	// --reassign-env), so the only way forward is to leave --env off (or match it). Each was
+	// counted as "not run".
+	if len(refusedEnvs) > 0 {
+		fmt.Fprintf(os.Stderr, "\n  %d test case(s) were primed for a different environment and not run under %q:\n", len(refusedEnvs), environmentFlag)
+		for _, tcID := range refusedEnvs {
+			fmt.Fprintf(os.Stderr, "    %s\n", tcID)
+		}
+		fmt.Fprintln(os.Stderr, "  Execute them without --env to record each under the environment it was primed for.")
+	}
+
 	// Print summary. BUG-200: five buckets in the fixed order
 	// passed, skipped, not run, failed, errored. "not run" counts test cases
 	// GTMS refused to run (apart from normal skips) and drives a non-zero exit.
@@ -1686,7 +2221,7 @@ func isMode3ExecuteAdapterName(name string) bool {
 // it to ensure a pass under a different framework (e.g. Playwright)
 // cannot suppress execution of a different framework's run on the same
 // TC. Counting unit is `(testcase, framework)` per ENH-146.
-func shouldSkipExecute(root, tcID string, resolved *adapter.ResolvedAdapter, framework string, source1 []executePassCandidate) string {
+func shouldSkipExecute(root, tcID string, resolved *adapter.ResolvedAdapter, framework, run string, source1 []executePassCandidate) string {
 	if adapter.IsManualFramework(resolved) {
 		return ""
 	}
@@ -1701,7 +2236,7 @@ func shouldSkipExecute(root, tcID string, resolved *adapter.ResolvedAdapter, fra
 	// another framework wired to the same TC. Drift was already gated
 	// above, so a stale pass would have surfaced as "stale wiring"
 	// upstream.
-	if isAlreadyPassing(root, tcID, framework, source1) {
+	if isAlreadyPassing(root, tcID, framework, run, source1) {
 		return "already passing"
 	}
 
@@ -1803,10 +2338,16 @@ func printBulkRefusal(err error, reported map[string]bool) {
 // run does not re-scan every handoff per test case (the REV-270 O(TC x handoffs)
 // trap the coordinator flagged).
 type executePassCandidate struct {
-	stamp     string
-	mtime     time.Time
-	isPass    bool
-	framework string
+	// ENH-254: the raw strings the shared rule (resulttime) needs. executedAt is the
+	// handoff's executed_at (time the test ran, if supplied), completed is GTMS's
+	// recorded time, created the fallback. isPass/task feed the order's later levels.
+	executedAt string
+	completed  string
+	created    string
+	isPass     bool
+	framework  string
+	run        string // ENH-240: the handoff's run label (rc.Run)
+	task       string
 }
 
 // buildExecutePassCandidates groups the execute handoffs from one scan by target,
@@ -1822,15 +2363,14 @@ func buildExecutePassCandidates(scan *result.Scan) map[string][]executePassCandi
 		if rc == nil || !result.IsExecuteContract(rc) {
 			continue
 		}
-		stamp := rc.Completed
-		if stamp == "" {
-			stamp = rc.Created
-		}
 		out[rc.Target] = append(out[rc.Target], executePassCandidate{
-			stamp:     stamp,
-			mtime:     time.Unix(0, e.MTime),
-			isPass:    rc.Status == "complete" && rc.Result == "pass",
-			framework: rc.Framework,
+			executedAt: string(rc.ExecutedAt),
+			completed:  rc.Completed,
+			created:    rc.Created,
+			isPass:     rc.Status == "complete" && rc.Result == "pass",
+			framework:  rc.Framework,
+			run:        string(rc.Run),
+			task:       rc.Task,
 		})
 	}
 	return out
@@ -1841,41 +2381,28 @@ func buildExecutePassCandidates(scan *result.Scan) map[string][]executePassCandi
 // pre-scanned in source1 so a bulk run scans the directory once; Source 2 (the
 // committed gtms/execution records) is read here per test case, name-filtered, and
 // stays VETO-ONLY.
-func isAlreadyPassing(root, tcID, framework string, source1 []executePassCandidate) bool {
+// ENH-240 (Owner Decision 1): when run is non-empty, only evidence recorded under that
+// same run name counts -- a pass under another run, or with no run name, is ignored, so
+// the first bulk execute under a new name runs everything. When run is empty, no run
+// filter is applied and behaviour is exactly as before this change.
+func isAlreadyPassing(root, tcID, framework, run string, source1 []executePassCandidate) bool {
 	var (
-		haveBest     bool
-		sawMalformed bool
-		latestStamp  time.Time
-		latestMtime  time.Time
-		latestPass   bool
+		haveBest            bool
+		best                resulttime.Candidate
+		anyNonPassLacksTime bool
 	)
-	// consider folds one candidate (an execute handoff or an execution record)
-	// into the running selection: the newer instant wins; on an equal instant the
-	// newer file mtime wins; on a full tie a non-pass outranks a pass (fail closed,
-	// and independent of directory read order). An empty stamp never ranks. A
-	// malformed stamp never ranks either, and it also rules out a skip (see
-	// sawMalformed at the return below).
-	consider := func(rawStamp string, mtime time.Time, isPass bool) {
-		if rawStamp == "" {
-			return
+	// consider folds one candidate (an execute handoff or an execution record) into the
+	// running selection using the shared ENH-254 order (resulttime.More): compared as
+	// instants, never by text or file mtime. A non-pass whose time cannot be trusted (an
+	// unreadable or impossible time, or a non-terminal/truncated execute handoff) sets
+	// anyNonPassLacksTime, which fail-closes the skip -- the test case is run again.
+	consider := func(c resulttime.Candidate) {
+		if !c.IsPass && !c.HasTime {
+			anyNonPassLacksTime = true
 		}
-		stamp, pErr := time.Parse(time.RFC3339, rawStamp)
-		if pErr != nil {
-			sawMalformed = true
-			return
+		if !haveBest || resulttime.More(c, best) {
+			best, haveBest = c, true
 		}
-		if !haveBest {
-			haveBest, latestStamp, latestMtime, latestPass = true, stamp, mtime, isPass
-			return
-		}
-		switch {
-		case stamp.After(latestStamp):
-		case stamp.Equal(latestStamp) && mtime.After(latestMtime):
-		case stamp.Equal(latestStamp) && mtime.Equal(latestMtime) && latestPass && !isPass:
-		default:
-			return
-		}
-		latestStamp, latestMtime, latestPass = stamp, mtime, isPass
 	}
 
 	// Source 1: execute handoffs under .gtms/results/, pre-scanned once per bulk
@@ -1886,7 +2413,11 @@ func isAlreadyPassing(root, tcID, framework string, source1 []executePassCandida
 		if framework != "" && c.framework != framework {
 			continue
 		}
-		consider(c.stamp, c.mtime, c.isPass)
+		// ENH-240: when a run name is in force, only same-run evidence counts.
+		if run != "" && c.run != run {
+			continue
+		}
+		consider(resulttime.NewCandidate(c.executedAt, c.completed, c.created, c.isPass, c.task))
 	}
 
 	// Source 2: trusted execution records under gtms/execution/ (REV-264 CODEX-002),
@@ -1933,15 +2464,25 @@ func isAlreadyPassing(root, tcID, framework string, source1 []executePassCandida
 				if framework != "" && rf.Framework != framework {
 					continue
 				}
+				// ENH-240: a record under another run name cannot veto a same-run skip.
+				if run != "" && rf.Run != run {
+					continue
+				}
 				if r0.Outcome == "pass" {
 					continue // veto-only: a pass record never establishes/strengthens a skip
 				}
-				consider(rf.CompletedAt, info.ModTime(), false)
+				// ENH-254: a committed non-pass record participates by the shared rule --
+				// its time the test ran is the row's executed_at when supplied, else the
+				// record's completed_at. An unreadable or impossible time makes it a
+				// non-pass lacking a trustworthy time, which stops the skip.
+				consider(resulttime.NewCandidate(r0.ExecutedAt, rf.CompletedAt, "", false, rf.TaskID))
 			}
 		}
 	}
 
-	return haveBest && latestPass && !sawMalformed
+	// ENH-254 Decision 4: skip only when the latest result by the time it ran is a
+	// trustworthy pass AND no non-pass carries an untrustworthy time (fail-closed).
+	return haveBest && best.HasTime && best.IsPass && !anyNonPassLacksTime
 }
 
 // executionDirLinkedOrMissing classifies gtms/execution for the already-passing
@@ -1979,6 +2520,25 @@ func sameFilesystemPath(a, b string) bool {
 		return strings.EqualFold(a, b)
 	}
 	return a == b
+}
+
+// singleExecuteExitError returns the error that makes a single
+// `gtms execute <tc-id>` exit non-zero: an adapter failure (status: error), or
+// a clean run whose test failed or errored (BUG-226). Pass and skip return nil.
+// The output is already printed, so the error is marked displayed.
+func singleExecuteExitError(res *adapter.InvokeResult) error {
+	if res == nil {
+		return nil
+	}
+	switch {
+	case res.Status == "error":
+		return output.AsDisplayed(fmt.Errorf("task failed: %s", res.Summary))
+	case res.Status == "complete" && res.Result == "fail":
+		return output.AsDisplayed(fmt.Errorf("test failed: %s", res.Target))
+	case res.Status == "complete" && res.Result == "error":
+		return output.AsDisplayed(fmt.Errorf("test outcome unknown: %s", res.Target))
+	}
+	return nil
 }
 
 // formatExecuteOutput prints the result of an execute command.

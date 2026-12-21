@@ -65,9 +65,37 @@ func TestTcIsTriaged_FrameworkAware(t *testing.T) {
 	byTC, err := activeTriageByTC(root, []string{"tc-11111111"})
 	require.NoError(t, err)
 
-	assert.True(t, tcIsTriaged(byTC["tc-11111111"], ""), "any active record triages when no framework is selected")
-	assert.True(t, tcIsTriaged(byTC["tc-11111111"], "playwright"))
-	assert.False(t, tcIsTriaged(byTC["tc-11111111"], "bats"), "a classification on another framework must not count")
+	// ENH-257 AC15: a test case counts as triaged only when an active note exists for
+	// the RUN of the result the view shows. Here the playwright result has no run name
+	// and the note has none, so they match.
+	overlay := map[string]overlayHit{
+		overlayKey("tc-11111111", "playwright"): {Run: ""},
+	}
+	assert.True(t, tcIsTriaged(byTC["tc-11111111"], "", overlay, "tc-11111111", false), "any active record triages when no framework is selected")
+	assert.True(t, tcIsTriaged(byTC["tc-11111111"], "playwright", overlay, "tc-11111111", false))
+	assert.False(t, tcIsTriaged(byTC["tc-11111111"], "bats", overlay, "tc-11111111", false), "a classification on another framework must not count")
+}
+
+// REV-335 CLAUDE-001: in the plain (not by-run) path, a note with no run and NO result
+// (no overlay entry) still counts as triaged -- the AC17 fallback that keeps a project
+// which never used run names counting its notes on a fresh clone or after gtms reset.
+// By-run strict counting does NOT fall back.
+func TestTcIsTriaged_NoRunNoResultFallsBack(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "gtms.config", "project:\n  name: x\n  repo: x\n")
+	putTriageRecord(t, root, "tc-11111111", "bats", "environment", "fail", "")
+
+	byTC, err := activeTriageByTC(root, []string{"tc-11111111"})
+	require.NoError(t, err)
+
+	emptyOverlay := map[string]overlayHit{} // no .gtms/results: no result for the pair
+
+	assert.True(t, tcIsTriaged(byTC["tc-11111111"], "", emptyOverlay, "tc-11111111", false),
+		"plain path: a no-run note with no result must still count as triaged (AC17)")
+	assert.True(t, tcIsTriaged(byTC["tc-11111111"], "bats", emptyOverlay, "tc-11111111", false),
+		"plain path with --framework bats: the no-run note still counts")
+	assert.False(t, tcIsTriaged(byTC["tc-11111111"], "", emptyOverlay, "tc-11111111", true),
+		"by-run path is strict: no result under the run means not triaged")
 }
 
 // --- AttachTriageToEntries ---
@@ -170,6 +198,10 @@ func TestFolderTriagedCounts_DedupesMultiFramework(t *testing.T) {
 	writeFile(t, root, "gtms.config", "project:\n  name: x\n  repo: x\n")
 	writeSpecInFolder(t, root, "checkout", "tc-66666666")
 	writeSpecInFolder(t, root, "checkout", "tc-11111111")
+	// REV-335 CLAUDE-001: no results are seeded on purpose. With no .gtms/results (a
+	// fresh clone or after gtms reset) a note with no run still counts as triaged in
+	// the plain summary, via the no-run / sole-note fallback (AC17). The cycle-0
+	// seedLegacyRecord lines that masked the broken strict behaviour are removed.
 	// tc-66666666 classified on BOTH frameworks -> still counts once.
 	putTriageRecord(t, root, "tc-66666666", "bats", "environment", "fail", "")
 	putTriageRecord(t, root, "tc-66666666", "playwright", "app-wrong", "fail", "")

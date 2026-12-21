@@ -40,6 +40,12 @@ func TestBUG213_SourceGuard_NoUnsanctionedDirectWrites(t *testing.T) {
 		"writeConfigForParent":       true,
 		"WriteConfig":                true,
 		"backupConfigNeverOverwrite": true,
+		// ENH-238: the merge/atomic gtms.config writers. The target is always the
+		// root-level gtms.config (temp file created in the project root itself; a
+		// symlinked gtms.config is refused upstream, AC18), so they are
+		// containment-safe by construction, like the writers above.
+		"defaultConfigTempWrite": true,
+		"writeConfigAtomic":      true,
 		// BUG-208 .gitignore writers.
 		"ensureGitignoreForParent":    true,
 		"ensureGitignore":             true,
@@ -57,7 +63,12 @@ func TestBUG213_SourceGuard_NoUnsanctionedDirectWrites(t *testing.T) {
 	// they are safe only because the checked installer hands them an absolute
 	// path it has already validated. Pin their callers.
 	writeCompanionCallers := map[string]bool{"applyUpgradeableAssetForParent": true}
-	writeFileAtomicCallers := map[string]bool{"applyUpgradeableAssetForParent": true, "writeCompanion": true}
+	// BUG-197 fix round 2: writeCompanionKept is the slot-finding/atomic-write body
+	// extracted verbatim from writeCompanion, so it inherits writeCompanion's
+	// sanctioned status. Its only callers are writeCompanion and the
+	// containment-checked offerBatsRunnerCompanion (the coupled bats-runner path),
+	// both of which validate the path before handing it over.
+	writeFileAtomicCallers := map[string]bool{"applyUpgradeableAssetForParent": true, "writeCompanion": true, "writeCompanionKept": true, "applyMergePlan": true}
 
 	entries, err := os.ReadDir(".")
 	require.NoError(t, err, "reading internal/scaffold/")

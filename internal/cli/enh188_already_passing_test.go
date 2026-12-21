@@ -24,7 +24,7 @@ func alreadyPassingOnDisk(root, tcID, framework string) bool {
 	scan := result.OpenScan(root)
 	cand := buildExecutePassCandidates(scan)
 	scan.Close()
-	return isAlreadyPassing(root, tcID, framework, cand[tcID])
+	return isAlreadyPassing(root, tcID, framework, "", cand[tcID])
 }
 
 // writeHandoffRaw writes an arbitrary handoff YAML body under root/.gtms/results
@@ -81,15 +81,19 @@ func TestENH188_IsAlreadyPassing_Tiebreak(t *testing.T) {
 		why                 string
 	}
 	cases := map[string]setup{
+		// ENH-254 Decision 4: times are compared as instants and ties are broken by
+		// outcome (a non-pass outranks a pass) then task ID -- never by file mtime. So on
+		// an equal `completed` stamp (equal time the test ran) the error always wins,
+		// whichever file is newer on disk.
 		"same stamp, error newer mtime -> not passing": {
 			passStamp: stampA, errStamp: stampA,
 			passMtime: base, errMtime: newer,
-			want: false, why: "newer handoff (error) wins on the stamp tie",
+			want: false, why: "full tie on equal time: a non-pass outranks a pass",
 		},
-		"same stamp, pass newer mtime -> passing": {
+		"same stamp, pass newer mtime -> still not passing (mtime no longer decides)": {
 			passStamp: stampA, errStamp: stampA,
 			passMtime: newer, errMtime: base,
-			want: true, why: "newer handoff (pass) wins on the stamp tie",
+			want: false, why: "full tie on equal time: a non-pass outranks a pass, regardless of mtime (ENH-254)",
 		},
 		"same stamp, same mtime -> not passing (fail closed)": {
 			passStamp: stampA, errStamp: stampA,
@@ -207,14 +211,14 @@ func TestENH188_RenderBulkContractWarnings_IncludesPipelineFailure(t *testing.T)
 	os.Stderr = w
 	renderBulkContractWarnings([]string{
 		"Pipeline record could not be written: open gtms/execution: not a directory",
-		"Adapter produced no output.", // an unrelated advisory must NOT be rendered here
+		"a deprecation notice from the adapter", // an unrelated advisory must NOT be rendered here
 	})
 	_ = w.Close()
 	os.Stderr = old
 	out, _ := io.ReadAll(r)
 	got := string(out)
 	assert.Contains(t, got, "Pipeline record could not be written", "the pipeline-record failure must reach bulk stderr")
-	assert.NotContains(t, got, "Adapter produced no output", "unrelated advisories stay out of the bulk contract-warning filter")
+	assert.NotContains(t, got, "a deprecation notice from the adapter", "unrelated advisories stay out of the bulk contract-warning filter")
 }
 
 // writeExecRecord writes a trusted per-test execution record under gtms/execution/

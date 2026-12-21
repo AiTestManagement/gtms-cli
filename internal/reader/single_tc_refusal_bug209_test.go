@@ -72,17 +72,17 @@ func TestBUG209_TriageSingleTestCaseReadsReportRefusal(t *testing.T) {
 	require.NoError(t, err)
 
 	// Control: a single-link handoff is not a refusal.
-	view, err := ShowTriage(root, singleTCRefusalID, "bats")
+	view, err := ShowTriage(root, singleTCRefusalID, "bats", TriageSelect{})
 	require.NoError(t, err)
 	assert.False(t, view.Diagnostics.Affected(), "a single-link handoff must not be refused")
 
 	require.NoError(t, os.Link(handoff, filepath.Join(t.TempDir(), "other-link.yaml")))
 
-	view, err = ShowTriage(root, singleTCRefusalID, "bats")
+	view, err = ShowTriage(root, singleTCRefusalID, "bats", TriageSelect{})
 	require.NoError(t, err)
 	assert.True(t, view.Diagnostics.Affected(), "triage show must report the refusal")
 
-	views, diags, err := ListTriageForTCWithSnapshot(snap, root, singleTCRefusalID, "", false)
+	views, diags, err := ListTriageForTCWithSnapshot(snap, root, singleTCRefusalID, "", false, TriageRunFilter{})
 	require.NoError(t, err)
 	assert.Len(t, views, 1, "the safe record must still be listed")
 	assert.True(t, diags.Affected(), "triage --list <tc> must report the refusal")
@@ -118,9 +118,9 @@ func TestBUG209_ScanFailureIsReportedByEveryReader(t *testing.T) {
 	assertReported("gaps", diags, err)
 	_, diags, err = MapWithDiagnostics(root, nil, "", false)
 	assertReported("map", diags, err)
-	_, diags, err = ListTriageWithDiagnostics(root, nil, "", false)
+	_, diags, err = ListTriageWithDiagnostics(root, nil, "", false, TriageRunFilter{})
 	assertReported("triage --list", diags, err)
-	view, err := ShowTriage(root, singleTCRefusalID, "bats")
+	view, err := ShowTriage(root, singleTCRefusalID, "bats", TriageSelect{})
 	require.NoError(t, err)
 	assertReported("triage <tc>", view.Diagnostics, nil)
 }

@@ -63,7 +63,7 @@ func TestShowTriage_ComparisonAcrossHandoff(t *testing.T) {
 			}
 			putTriageRecord(t, root, "tc-11111111", "bats", "environment", c.snapResult, "")
 
-			view, err := ShowTriage(root, "tc-11111111", "bats")
+			view, err := ShowTriage(root, "tc-11111111", "bats", TriageSelect{})
 			require.NoError(t, err)
 			assert.Equal(t, c.snapResult, view.Record.Snapshot.Result, "snapshot result must stay raw")
 			if c.want == nil {
@@ -82,26 +82,26 @@ func TestShowTriage_Selection(t *testing.T) {
 
 	// Sole record: framework omitted resolves it.
 	putTriageRecord(t, root, "tc-11111111", "bats", "environment", "fail", "")
-	sole, err := ShowTriage(root, "tc-11111111", "")
+	sole, err := ShowTriage(root, "tc-11111111", "", TriageSelect{})
 	require.NoError(t, err)
 	assert.Equal(t, "bats", sole.Record.Framework)
 
 	// Ambiguity: two records, framework omitted -> error naming both.
 	putTriageRecord(t, root, "tc-22222222", "bats", "environment", "fail", "")
 	putTriageRecord(t, root, "tc-22222222", "playwright", "test-wrong", "pass", "2026-08-27T10:00:00Z")
-	_, err = ShowTriage(root, "tc-22222222", "")
+	_, err = ShowTriage(root, "tc-22222222", "", TriageSelect{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bats")
 	assert.Contains(t, err.Error(), "playwright")
 
 	// Resolved record returned directly, no lifecycle flag.
-	resolved, err := ShowTriage(root, "tc-22222222", "playwright")
+	resolved, err := ShowTriage(root, "tc-22222222", "playwright", TriageSelect{})
 	require.NoError(t, err)
 	assert.Equal(t, triage.StatusResolved, resolved.Record.Status)
 	assert.NotEmpty(t, resolved.Record.ResolvedAt)
 
 	// Missing pair: named no-record error naming both components.
-	_, err = ShowTriage(root, "tc-33333333", "bats")
+	_, err = ShowTriage(root, "tc-33333333", "bats", TriageSelect{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "tc-33333333")
 	assert.Contains(t, err.Error(), "bats")

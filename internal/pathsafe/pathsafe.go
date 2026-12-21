@@ -63,6 +63,29 @@ func SanitizeControlChars(s string) string {
 	return b.String()
 }
 
+// ErrorCauseNoPath renders err as a human cause that contains no filesystem path.
+// A filesystem failure in Go carries the offending path in *os.PathError.Path (or
+// *os.LinkError.Old/New), which can be an absolute path exposing the workstation
+// layout and username. This unwraps those, returning only the operation and the
+// underlying cause (for example "open: permission denied", "rename: file exists"),
+// so a diagnostic can name a project-relative path itself and append this
+// path-free cause. Any other error is returned as its own Error() text, which the
+// callers in GTMS only ever build without embedding a path.
+func ErrorCauseNoPath(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe *os.PathError
+	if errors.As(err, &pe) {
+		return pe.Op + ": " + pe.Err.Error()
+	}
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		return le.Op + ": " + le.Err.Error()
+	}
+	return err.Error()
+}
+
 // ValidateFilenameComponent rejects values that are unsafe for use as a single
 // filename component. The label parameter names the value in error messages
 // (e.g. "test case ID", "framework", "task ID").

@@ -65,7 +65,7 @@ func TestRunStatusOverview_Table(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -82,7 +82,7 @@ func TestRunStatusOverview_JSON(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -109,7 +109,7 @@ func TestRunStatusOverview_JSON_Empty(t *testing.T) {
 	root := t.TempDir()
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -195,7 +195,7 @@ func TestRunStatusOverview_StatusKey(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -217,7 +217,7 @@ func TestRunStatusOverview_NoKeyInJSON(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -254,7 +254,7 @@ branch: main
 `)
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -294,7 +294,7 @@ branch: main
 `)
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	// CON-023 / ENH-146 retired the legacy AutomateStatus/ExecuteStatus JSON
@@ -364,7 +364,7 @@ func TestRunStatusOverview_ScopeFeedback(t *testing.T) {
 		RelPath:   "gtms/test/cases/login/",
 		Recursive: false,
 	}
-	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -381,7 +381,7 @@ func TestRunStatusOverview_ScopeFeedbackRecursive(t *testing.T) {
 		RelPath:   "gtms/test/cases/login/",
 		Recursive: true,
 	}
-	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -398,7 +398,7 @@ func TestRunStatusOverview_ScopeFeedbackBeforeEmpty(t *testing.T) {
 		RelPath:   "gtms/test/cases/empty/",
 		Recursive: false,
 	}
-	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -411,7 +411,7 @@ func TestRunStatusOverview_NilScopeNoFeedback(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -590,7 +590,10 @@ func TestRunStatusFolderSummary_Empty(t *testing.T) {
 
 	out := buf.String()
 	assert.Contains(t, out, "No test cases found.")
-	assert.Contains(t, out, "gtms create")
+	// BUG-236: the Next hint is guidance now -- it leaves stdout (to stderr with
+	// guidance on, silent with guidance off), so the stdout buffer no longer holds it.
+	assert.NotContains(t, out, "Next:")
+	assert.NotContains(t, out, "gtms create")
 }
 
 func TestRunStatusFolderSummary_NoScopeLine(t *testing.T) {
@@ -613,7 +616,7 @@ func TestRunStatusOverview_RecursiveFlatList(t *testing.T) {
 	var buf bytes.Buffer
 
 	scope, _ := buildScopeFromArg(root, "", true)
-	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, scope, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -652,7 +655,7 @@ title: Manual Test
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-aaa1111", Framework: "manual", Result: "pass"})
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -674,7 +677,7 @@ title: Manual Test
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-aaa1111", Framework: "manual", Result: "pass"})
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	var entries []reader.PipelineEntry
@@ -731,7 +734,7 @@ func TestRunStatusOverview_RecursiveFlatList_JSON(t *testing.T) {
 	var buf bytes.Buffer
 
 	scope, _ := buildScopeFromArg(root, "", true)
-	err := runStatusOverview(&buf, root, scope, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, scope, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	var entries []reader.PipelineEntry
@@ -769,7 +772,7 @@ func TestRunStatusOverview_FrameworkInLastResult(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -786,7 +789,7 @@ func TestRunStatusOverview_JSON_FrameworkField(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	var entries []reader.PipelineEntry
@@ -1409,7 +1412,7 @@ title: Skipped Test
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-skip01", Framework: "bats", Result: "skipped"})
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -1434,7 +1437,7 @@ title: Skipped Test
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-skip01", Framework: "bats", Result: "skipped"})
 
 	var buf bytes.Buffer
-	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	var entries []reader.PipelineEntry
@@ -1458,7 +1461,7 @@ func TestRunStatusOverview_KeyIncludesSkipped(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()
@@ -1516,7 +1519,7 @@ func TestStatusHint_ManualPrimeRewrite(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms prime",
 		"hint must use gtms prime when adapter is manual-prime")
 	assert.Contains(t, hint, "--framework manual",
@@ -1544,7 +1547,7 @@ func TestStatusHint_ManualPrimeDefaultRewrite(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms prime",
 		"hint must use gtms prime even when manual-prime is the configured default")
 	assert.NotContains(t, hint, "gtms automate",
@@ -1569,7 +1572,7 @@ func TestStatusHint_NonManualUnchanged(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms automate",
 		"hint must use gtms automate for non-manual adapters")
 	assert.NotContains(t, hint, "gtms prime",
@@ -1587,7 +1590,7 @@ func TestStatusHint_NoConfigNoPanic(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms automate",
 		"nil config should fall through to default automate hint")
 }
@@ -1621,7 +1624,7 @@ func TestStatusHint_ENH150_DefaultsPrimeManualPrime(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms prime",
 		"ENH-150: defaults.prime=manual-prime must route to gtms prime hint")
 	assert.Contains(t, hint, "--framework manual",
@@ -1650,7 +1653,7 @@ func TestStatusHint_ENH150_SinglePrimeAdapterManualPrime(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms prime",
 		"ENH-150 single prime-bucket manual-prime must route to gtms prime hint")
 	assert.Contains(t, hint, "--framework manual",
@@ -1683,7 +1686,7 @@ func TestStatusHint_ENH150_NonManualAutomateDefaultSuppressesPrimeRewrite(t *tes
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms automate",
 		"non-manual defaults.automate must keep the gtms automate hint")
 	assert.NotContains(t, hint, "gtms prime",
@@ -1715,18 +1718,194 @@ func TestStatusHint_AmbiguousMultiAdapterNoDefault(t *testing.T) {
 		{TestCaseID: "tc-aaa1111", AutomateStatus: "none"},
 	}
 
-	hint := statusHint(entries)
+	hint := statusHint(entries, "", false)
 	assert.Contains(t, hint, "gtms automate",
 		"ambiguous multi-adapter projects must fall through to gtms automate")
 	assert.NotContains(t, hint, "gtms prime",
 		"must not assume manual-only when multiple adapters are registered without a default")
 }
 
+// --- BUG-236: framework-aware status hint ---
+
+func TestBUG236_StatusHint_ScriptFramework_Wiring(t *testing.T) {
+	// A shown row with no wiring for the script framework (FilteredOut) names both automate
+	// and link, with the framework, and never gtms prime (Decision 3 / AC6). Wiring wins
+	// over running when both apply.
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", FilteredOut: true},                                           // no wiring for fw
+		{TestCaseID: "tc-2", AutomateStatus: "complete", ExecuteStatus: "none"},           // wired, not run
+	}
+	hint := statusHint(entries, "shell", true)
+	assert.Contains(t, hint, "gtms automate <tc-id> --framework shell")
+	assert.Contains(t, hint, "gtms link <tc-id> --framework shell --artefact <path>")
+	assert.NotContains(t, hint, "gtms prime")
+}
+
+func TestBUG236_StatusHint_ScriptFramework_Execute(t *testing.T) {
+	// Every shown row wired to the framework, one not run: gtms execute with the framework
+	// (Decision 3 / AC7), and neither gtms automate nor gtms prime.
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", AutomateStatus: "complete", ExecuteStatus: "complete", LastResult: "pass"},
+		{TestCaseID: "tc-2", AutomateStatus: "complete", ExecuteStatus: "none"},
+	}
+	hint := statusHint(entries, "shell", true)
+	assert.Contains(t, hint, "gtms execute <tc-id> --framework shell")
+	assert.NotContains(t, hint, "gtms automate")
+	assert.NotContains(t, hint, "gtms prime")
+}
+
+func TestBUG236_StatusHint_ScriptFramework_AllRun(t *testing.T) {
+	// Every shown row has a result under the framework: no hint (Decision 3 / AC8).
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", AutomateStatus: "complete", ExecuteStatus: "complete", LastResult: "pass"},
+	}
+	assert.Equal(t, "", statusHint(entries, "shell", true))
+}
+
+func TestBUG236_StatusHint_ManualFilter_Prime(t *testing.T) {
+	// A row with no manual-kind result selected (FilteredOut, e.g. only an agent's result, or
+	// unprimed) gets the manual prime hint, word for word as today, with no --force
+	// (Decisions 4, 5 / AC9).
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", FilteredOut: true},                                    // only an agent's result
+		{TestCaseID: "tc-2", SelectedFramework: "manual", LastResult: "pass"},      // recorded
+	}
+	hint := statusHint(entries, "manual", false)
+	assert.Equal(t, "gtms prime <tc-id> --framework manual  -- stamp a manual result template", hint)
+	assert.NotContains(t, hint, "--force")
+}
+
+func TestBUG236_StatusHint_ManualFilter_Record(t *testing.T) {
+	// A row primed and not recorded (ManualReady, no result) gets the manual execute command,
+	// whichever adapter primed the file; no gtms prime (Decision 4 / AC10).
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", SelectedFramework: "manual", ManualReady: true, LastResult: "none"},
+		{TestCaseID: "tc-2", SelectedFramework: "manual", ManualReady: true, LastResult: "pass"},
+	}
+	hint := statusHint(entries, "manual", false)
+	assert.Contains(t, hint, "gtms execute <tc-id> --adapter manual-execute")
+	assert.NotContains(t, hint, "gtms prime")
+}
+
+func TestBUG236_StatusHint_AgentFilter_Prime(t *testing.T) {
+	// A row with no agent's result gets the agent prime command with a run and the
+	// gtms-tests-prime skill; never --framework agent or --force (Decisions 4, 5 / AC11).
+	entries := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", FilteredOut: true},                               // a person's result
+		{TestCaseID: "tc-2", SelectedFramework: "manual", LastResult: "pass"}, // an agent's result
+	}
+	hint := statusHint(entries, "agent", false)
+	assert.Contains(t, hint, "gtms prime <tc-id> --adapter agent-prime --run <name>")
+	assert.Contains(t, hint, "gtms-tests-prime")
+	assert.NotContains(t, hint, "--framework agent")
+	assert.NotContains(t, hint, "--force")
+}
+
+func TestBUG236_StatusHint_UnrecognizedName_NoHint(t *testing.T) {
+	// A --framework value that is no framework GTMS recognises gets no hint (Decision 12 /
+	// AC14a). recognized is false for such a name.
+	entries := []reader.PipelineEntry{{TestCaseID: "tc-1", FilteredOut: true}}
+	assert.Equal(t, "", statusHint(entries, "zzz", false))
+}
+
+func TestBUG236_StatusHint_Decision13_ActivePrimePathExecuteExcluded(t *testing.T) {
+	// A row whose prime-path execute is pending/in-progress is left out of the working: when
+	// it is the only thing outstanding there is no hint; when another row needs something the
+	// hint is worked out from that row (Decision 13 / AC14b).
+	only := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", SelectedFramework: "manual", LastResult: "pass"},    // an agent's result (recorded)
+		{TestCaseID: "tc-2", FilteredOut: true, HasActivePrimePathExecute: true}, // run in flight
+	}
+	assert.Equal(t, "", statusHint(only, "agent", false))
+
+	withOther := append([]reader.PipelineEntry{}, only...)
+	withOther = append(withOther, reader.PipelineEntry{TestCaseID: "tc-3", FilteredOut: true}) // needs priming
+	hint := statusHint(withOther, "agent", false)
+	assert.Contains(t, hint, "gtms prime <tc-id> --adapter agent-prime --run <name>")
+}
+
+func TestBUG236_StatusHint_NoFilterUnchanged(t *testing.T) {
+	// With no --framework the hint is byte-for-byte today's (Decision 6 / AC12). appConfig nil
+	// falls through to the generic automate hint.
+	saved := appConfig
+	defer func() { appConfig = saved }()
+	appConfig = nil
+	entries := []reader.PipelineEntry{{TestCaseID: "tc-1", AutomateStatus: "none"}}
+	assert.Contains(t, statusHint(entries, "", false), "gtms automate")
+}
+
+func TestBUG236_StatusHint_ScriptFramework_IgnoresPrimePathExclusion(t *testing.T) {
+	// REV-381 CLAUDE-001 / CODEX-002: Decision 13 (the active-prime-path exclusion) is scoped
+	// to --framework agent and manual. Under a script framework's filter a row with an active
+	// prime-path execute still needs its own framework's wiring or execute hint (Decision 3,
+	// AC6/AC7), so the row is NOT skipped.
+	unwired := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", FilteredOut: true, HasActivePrimePathExecute: true},
+	}
+	h1 := statusHint(unwired, "shell", true)
+	assert.Contains(t, h1, "gtms automate <tc-id> --framework shell")
+	assert.Contains(t, h1, "gtms link <tc-id> --framework shell --artefact <path>")
+
+	wiredUnrun := []reader.PipelineEntry{
+		{TestCaseID: "tc-2", AutomateStatus: "complete", ExecuteStatus: "none", HasActivePrimePathExecute: true},
+	}
+	h2 := statusHint(wiredUnrun, "shell", true)
+	assert.Contains(t, h2, "gtms execute <tc-id> --framework shell")
+}
+
+func TestBUG236_StatusHint_ManualFilter_ExcludesActivePrimePathExecute(t *testing.T) {
+	// REV-381: Decision 13 applies under --framework manual too (a row being run on the prime
+	// path is not a test that needs priming/recording). When it is the only thing outstanding,
+	// no hint; when another row needs priming, the hint comes from that row.
+	only := []reader.PipelineEntry{
+		{TestCaseID: "tc-1", SelectedFramework: "manual", LastResult: "pass"},                                                   // recorded
+		{TestCaseID: "tc-2", SelectedFramework: "manual", ManualReady: true, LastResult: "none", HasActivePrimePathExecute: true}, // run in flight
+	}
+	assert.Equal(t, "", statusHint(only, "manual", false))
+
+	withOther := append([]reader.PipelineEntry{}, only...)
+	withOther = append(withOther, reader.PipelineEntry{TestCaseID: "tc-3", FilteredOut: true}) // no manual result
+	assert.Contains(t, statusHint(withOther, "manual", false),
+		"gtms prime <tc-id> --framework manual")
+}
+
+func TestBUG236_RunStatusOverview_AddsNoFrameworkScan(t *testing.T) {
+	// REV-381 CODEX-003 / CLAUDE-002: the status overview must not run its own framework
+	// recognition scan -- recognition is threaded in from the command entry. With a malformed
+	// wiring file present, a recursive overview (no folder-summary / subfolder pass) warns about
+	// it exactly once, from its single pipeline read; the removed recognition scan would have
+	// doubled it.
+	skipIfShort(t)
+	root := t.TempDir()
+	writeTestFile(t, root, filepath.Join("gtms/test/cases/checkout", "tc-aaa1111-x.md"), `---
+gtms_schema: "test-case/v2"
+type: Test Case Spec
+test_type: Functional
+test_case_id: tc-aaa1111
+title: A
+requirement: R
+---
+`)
+	writeTestFile(t, root, filepath.Join("gtms/automation/wiring", "tc-aaa1111--bad.wiring.yaml"), ":::bad:::\n")
+	saved := appConfig
+	defer func() { appConfig = saved }()
+	appConfig = &config.Config{Guidance: true}
+
+	scope, err := buildScopeFromArg(root, "", true) // recursive whole-project (no subfolder pass)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	stderr := captureStderr(t, func() {
+		_ = runStatusOverview(&buf, root, scope, false, "bats", true, false, "", nil, true)
+	})
+	assert.Equal(t, 1, strings.Count(stderr, "warning: skipping wiring file"),
+		"the status overview must warn about a malformed wiring file once (no extra recognition scan)")
+}
+
 func TestBUG078_StatusLegendUsesENH130Vocabulary(t *testing.T) {
 	root := setupStatusFixture(t)
 	var buf bytes.Buffer
 
-	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil)
+	err := runStatusOverview(&buf, root, nil, false, "", false, false, "", nil, false)
 	require.NoError(t, err)
 
 	out := buf.String()

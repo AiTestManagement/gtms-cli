@@ -42,8 +42,13 @@ Available presets:
 
 Plain 'gtms init' in a repository with no GTMS project scaffolds the 'manual'
 default preset (the beginner-friendly path). In an already-initialised project
-it lists the available presets and exits without mutation. Use '--presets' to
-list presets without scaffolding in either case.
+it changes nothing and names the project's preset (recorded in gtms.config, or
+detected from its shape) plus the refresh command. Use '--presets' to list
+presets without scaffolding in either case.
+
+GTMS records the preset it created a project with in gtms.config as
+project.preset, so a refresh needs no remembering. A project created before this
+was added has its preset detected from its shape on refresh and recorded then.
 
 Examples:
   gtms init                          -- scaffold with the manual default preset (no existing gtms.config)
@@ -52,39 +57,65 @@ Examples:
   gtms init --preset bats            -- BATS shell testing with local runner
   gtms init --preset playwright      -- Playwright browser testing
   gtms init --name "My Project"      -- specify project name (default: directory name)
+  gtms init --force                  -- refresh the current project with its recorded or detected preset
   gtms init --force --preset bats    -- refresh a bats project, including a pristine bats-runner.sh shipped by v0.3.0 to
-                                        v0.3.2 (the v0.2.0 runner is not recognised) and the BATS template
-                                        gtms/automation/templates/bats.template.bats
+                                        v0.4.1 and the TAP classifier bats-tap.sh shipped by v0.3.0 to v0.4.1; the
+                                        v0.2.0 runner and classifier are not recognised, so a v0.2.0 project keeps both
+                                        and gets the corrected files beside them (as .gtms-new) to apply by hand; and the
+                                        BATS template gtms/automation/templates/bats.template.bats; a --preset that
+                                        differs from the project's known preset is refused
   gtms init --force --preset playwright -- refresh a playwright project, including a pristine older playwright-runner.sh
-  gtms init --force --demo           -- refresh a demo project, including _demo/adapters/create-demo.sh
+  gtms init --force --demo           -- refresh a demo project, including the three demo scripts under _demo/adapters/
   gtms init --demo                   -- seed demo data for learning the pipeline
   gtms init --guidance-off           -- disable post-command guidance messages
   gtms init --guidance-on            -- re-enable post-command guidance messages
 
-Refreshing an existing project ('gtms init --force' with --preset or --demo;
-use the preset the project was created with):
-  - gtms.config is saved to gtms.config.bak (then gtms.config.bak.2, ...)
-    before it is rewritten. No earlier backup is overwritten, and init names
-    the backup it wrote. A gtms.config that is a symlink or other non-regular
-    file is refused before anything changes.
+Refreshing an existing project ('gtms init --force', with or without --preset,
+or '--force --demo'; GTMS uses the project's recorded or detected preset, so you
+need not name it):
+  - Your gtms.config is kept and merged: only keys that are genuinely new are
+    added, and every other byte (your adapters, changed defaults, comments,
+    unknown keys, line endings) is left exactly as you wrote it. A key GTMS
+    shipped before and you removed is treated as deleted on purpose and is not
+    added back.
+  - A backup is written only when the merge changes gtms.config: the previous
+    file is saved to gtms.config.bak (then gtms.config.bak.2, ...), no earlier
+    backup is overwritten, and init names the backup it wrote. A refresh that
+    changes nothing writes no backup. A gtms.config that cannot be read or fails
+    validation, or that is a symlink or other non-regular file, is refused before
+    anything changes; rename it if you want a fresh config.
   - Upgradeable scaffold files: both test case templates, both result
-    templates, the four create and prime scripts, the authoring guide, the
-    result schema, the gtms-tests-create skill and the skills README (every
-    preset); the runner (bats, playwright); the BATS template (bats only);
-    _demo/adapters/create-demo.sh (--demo).
+    templates, the six create, prime and execute scripts (manual and agent),
+    the authoring guide, the result schema, the gtms-tests-create,
+    gtms-tests-prime, gtms-tests-execute and gtms-compare skills and the
+    skills README (every preset and --demo);
+    the runner and the TAP
+    classifier gtms/adapters/lib/bats-tap.sh (bats), the runner (playwright);
+    the BATS template (bats only); the three demo scripts
+    _demo/adapters/create-demo.sh, automate-demo-sh.sh and
+    automate-demo-cmd.sh (--demo).
   - A pristine older shipped copy is upgraded in place. A current copy is
     left unchanged (the --preset route lists it under 'Skipped (already
     exist):'). An edited or unrecognised copy is left untouched, and the
     shipped version is written beside it as <file>.gtms-new (or the next free
     <file>.gtms-new.N). Line endings (CRLF or LF) do not affect the comparison.
+  - The bats runner depends on the TAP classifier, so the classifier is
+    refreshed first and the runner is upgraded or installed only when the
+    classifier is then current. When it is not (you kept an edited
+    classifier, for example), an older or missing runner is left as it is
+    and the shipped runner is written as a .gtms-new companion to apply
+    after the classifier's; a runner that is already current is left
+    unchanged, with no companion.
   - Missing scaffold files, such as a new starter skill, are added. Other
     existing files are left as they are.
   - A renamed GTMS folder is refreshed in place.
-Plain 'gtms init --force' in an existing project changes nothing.
+Bare 'gtms init --force' in an existing project refreshes it with the recorded
+or detected preset (the same as naming that preset with --preset).
 
-Preset switching is not supported in-place. To choose a different preset for
-an existing project, remove gtms.config and generated scaffold assets, then
-re-run init.`,
+Preset switching is not supported in-place: a '--preset' that differs from the
+project's known preset is refused before any change. To choose a different
+preset for an existing project, remove gtms.config and generated scaffold
+assets, then re-run init.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -120,6 +151,15 @@ re-run init.`,
 			// project-creation flags. They work from any subdirectory -- if cwd
 			// has no gtms.config, walk ancestors to find the project root.
 			configPath := filepath.Join(cwd, "gtms.config")
+
+			// ENH-237: preset resolution carried from the bare-`--force` branch into
+			// the normal scaffold path below, so resolution happens exactly once.
+			presetResolved := false
+			presetWriteBack := false
+			presetSource := scaffold.PresetSourcePassed
+			presetSourceDetail := ""
+			presetConflictNote := ""
+
 			if (guidanceOffFlag || guidanceOnFlag) && !demoFlag {
 				if presetFlag != "" {
 					// guidance flags with --preset: proceed to scaffolding, apply guidance after
@@ -131,13 +171,11 @@ re-run init.`,
 						targetConfig = filepath.Join(ancestorRoot, "gtms.config")
 					}
 					if targetConfig != "" {
-						cfg, err := config.LoadFromFile(targetConfig)
-						if err != nil {
-							output.Errorf(err.Error(), "")
-							return output.AsDisplayed(err)
-						}
-						cfg.Guidance = !guidanceOffFlag
-						if err := config.WriteConfig(targetConfig, cfg); err != nil {
+						// ENH-238 OD13/AC32: flip only the guidance value as a
+						// byte-preserving merge (comments, key order and unknown keys
+						// kept), refusing a broken config with the rename hint, and
+						// writing no backup.
+						if err := scaffold.ApplyGuidanceToggle(targetConfig, !guidanceOffFlag); err != nil {
 							output.Errorf(err.Error(), "")
 							return output.AsDisplayed(err)
 						}
@@ -203,30 +241,56 @@ re-run init.`,
 					return nil
 				}
 
-				// Plain init / --force at the project root: list presets,
-				// hint at the re-init recipe, no mutation.
 				if existingProject {
-					fmt.Fprintf(os.Stderr, "This project is already initialized.\n\n")
-					printPresetList(os.Stderr)
-					fmt.Fprintf(os.Stderr, "\nTo choose a different preset, remove gtms.config and generated scaffold assets, then re-run 'gtms init --preset <name>'.\n")
-					// ENH-183: Re-surface the snippet CTA on re-init.
-					// CLAUDE-001 (BUG-207): name the snippet under the active GTMS folder,
-					// which is where it actually lives in a renamed project. Best-effort:
-					// fall back to gtms/ if discovery cannot resolve a single parent.
-					snippetParent := "gtms"
-					if pn, pErr := config.FindParentDir(cwd); pErr == nil {
-						snippetParent = pn
+					// ENH-237 OD5: resolve the project's preset (recorded or detected).
+					res, rErr := scaffold.ResolvePresetForInit(cwd, "")
+					if !forceFlag {
+						// Plain `gtms init` never refuses an existing project (OD5,
+						// CLAUDE-001): a resolution error (broken, invalid or non-regular
+						// gtms.config, or an unresolvable parent) is reported
+						// informationally; the command changes nothing and exits 0.
+						printPlainInitPresetMessage(cwd, res, rErr)
+						return nil
 					}
-					fmt.Fprintf(os.Stderr, "\n%s Wire your AI agent in: paste %s/AGENTS-SNIPPET.md into your CLAUDE.md / AGENTS.md\n", output.IconPending, snippetParent)
-					return nil
+					// Bare `gtms init --force` refreshes with the recorded or detected
+					// preset, exactly as `--force --preset <that>` would (OD5). A read
+					// failure, or a detection that cannot decide, is refused (OD4/OD6).
+					if rErr != nil {
+						output.Errorf(rErr.Error(), "")
+						return output.AsDisplayed(rErr)
+					}
+					if refErr := res.RefusalError(false); refErr != nil {
+						output.Errorf(refErr.Error(), "")
+						return output.AsDisplayed(refErr)
+					}
+					presetFlag = res.Preset
+					presetResolved = true
+					presetWriteBack = res.WriteBack
+					presetSource = res.Source
+					presetSourceDetail = res.SourceDetail
+					presetConflictNote = res.ConflictNote
+					// Fall through to the normal scaffold path below.
+				} else {
+					// Plain init / --force in an empty repo: scaffold the manual
+					// default preset (the nested-project guard below still fires for
+					// the ancestor case before any scaffolding happens).
+					presetFlag = scaffold.PresetManual
 				}
+			}
 
-				// Plain init / --force in an empty repo: fall through to
-				// scaffold the manual default preset. Set the preset flag
-				// so the downstream scaffolding code path runs unchanged.
-				// (The nested-project guard at line ~310 still fires for the
-				// ancestor case before any scaffolding happens.)
-				presetFlag = scaffold.PresetManual
+			// ENH-238 flag inputs shared by the merge routes.
+			var guidanceSet *bool
+			if guidanceOffFlag || guidanceOnFlag {
+				v := !guidanceOffFlag
+				guidanceSet = &v
+			}
+			var nameOverride *string
+			if nameFlag != "" {
+				nameOverride = &nameFlag
+			}
+			var repoOverride *string
+			if repoFlag != "" {
+				repoOverride = &repoFlag
 			}
 
 			// Handle --demo flag (before the "already exists" guard)
@@ -237,9 +301,12 @@ re-run init.`,
 				}
 
 				if configExists && !forceFlag {
-					// Config exists -- check idempotency, then merge demo data
+					// Config exists -- check idempotency, then merge demo data. ENH-238
+					// decision 31: refuse a broken config with the rename hint before the
+					// guidance refresh (already-seeded) or the demo merge (never-seeded).
 					cfg, err := config.LoadFromFile(configPath)
 					if err != nil {
+						err = scaffold.ConfigRefusalError(err)
 						output.Errorf(err.Error(), "")
 						return output.AsDisplayed(err)
 					}
@@ -264,27 +331,31 @@ re-run init.`,
 						fmt.Fprintf(os.Stderr, "%s\nTo re-seed files, delete _demo/ and set demo_seeded: false in gtms.config.\n", msg)
 						return nil
 					}
-					demoResult, err := scaffold.DemoSeed(cwd, false)
+					// Never-seeded existing project: merge only the demo entries +
+					// demo_seeded (and a guidance flag) via the single DemoSeed write
+					// (OD10/OD12). Preset keys are not refreshed on this route.
+					demoResult, err := scaffold.DemoSeed(cwd, scaffold.DemoOptions{
+						Force:       false,
+						GuidanceSet: guidanceSet,
+						// No Init runs on this route, so DemoSeed's backup path must
+						// emit the unsafe-.gitignore warning itself (AC26/OD12).
+						GeneralGitignoreRan: false,
+					})
 					if err != nil {
 						output.Errorf(err.Error(), "")
 						return output.AsDisplayed(err)
 					}
-					if guidanceOffFlag {
-						cfg2, loadErr := config.LoadFromFile(configPath)
-						if loadErr == nil {
-							cfg2.Guidance = false
-							_ = config.WriteConfig(configPath, cfg2)
-						}
-					}
 					// Existing-config demo-merge: no fresh inference happened here, so
 					// no project completion banner is printed (unchanged pre-ENH-190).
-					// No Init ran, so there is no Init config-backup to surface (BUG-203).
-					formatDemoOutput(cwd, "", "", false, nil, demoResult, !guidanceOffFlag)
+					// No Init ran, so there are no Init notes/warnings to surface.
+					formatDemoOutput(cwd, "", "", false, "", "", "", nil, demoResult, !guidanceOffFlag)
 					return nil
 				}
 
 				if !configExists || forceFlag {
-					// No config (or --force) -- run full init first with the manual preset, then seed demo
+					// No config (fresh) or --force -- scaffold with the manual preset, then
+					// let DemoSeed perform the single config write (OD11: at most one
+					// backup for the whole run, so Init defers all config work).
 					name := nameFlag
 					if name == "" {
 						name = filepath.Base(cwd)
@@ -305,16 +376,69 @@ re-run init.`,
 						}
 					}
 
+					// ENH-237 OD9: on --force --demo over an EXISTING project (R4), refresh
+					// with the project's OWN preset (recorded or detected), not manual --
+					// scaffold folders, runner assets, the config merge and the notes all
+					// use it. --demo cannot take --preset, so resolution runs with no flag;
+					// a project detection cannot decide is refused before any change, with
+					// the two-command recovery (OD4). A fresh --demo (no config) keeps the
+					// manual preset and records project.preset: manual (R2).
+					demoPreset := scaffold.PresetManual
+					demoWriteBack := false
+					demoPresetSource := scaffold.PresetSourcePassed
+					demoPresetSourceDetail := ""
+					if configExists {
+						res, rErr := scaffold.ResolvePresetForInit(cwd, "")
+						if rErr != nil {
+							output.Errorf(rErr.Error(), "")
+							return output.AsDisplayed(rErr)
+						}
+						if refErr := res.RefusalError(true); refErr != nil {
+							output.Errorf(refErr.Error(), "")
+							return output.AsDisplayed(refErr)
+						}
+						demoPreset = res.Preset
+						demoWriteBack = res.WriteBack
+						// CODEX-002: carry the full resolution into the demo output so R4
+						// renders the Preset line and the OD12 source line (detected/recorded,
+						// or proposed on the companion route).
+						demoPresetSource = res.Source
+						demoPresetSourceDetail = res.SourceDetail
+					}
+
+					// BUG-227 Decision 2 (defect fix): on --force --demo over an EXISTING
+					// config, Init below scaffolds folders, .gitignore and assets before
+					// DemoSeed runs the config merge. Plan the merge first, so an unmergeable
+					// shape refuses BEFORE Init writes anything -- the whole run then changes
+					// nothing on disk. A fresh project (no config) cannot refuse, so this is
+					// only needed when a config already exists.
+					if configExists {
+						if err := scaffold.PreflightDemoMerge(cwd, scaffold.DemoOptions{
+							Force:           forceFlag,
+							Name:            name,
+							Repo:            repo,
+							NameOverride:    nameOverride,
+							RepoOverride:    repoOverride,
+							GuidanceSet:     guidanceSet,
+							Preset:          demoPreset,
+							WriteBackPreset: demoWriteBack,
+						}); err != nil {
+							output.Errorf(err.Error(), "")
+							return output.AsDisplayed(err)
+						}
+					}
+
 					initOpts := scaffold.Options{
 						ProjectRoot: cwd,
 						Name:        name,
 						Repo:        repo,
-						// BUG-111 AC #31: demo init must NOT silently install BATS or
-						// Playwright preset assets. Use the manual preset so the demo
-						// path provides core scaffolding without framework runner files;
-						// demo brings its own _demo/adapters/ scripts.
-						Preset:      scaffold.PresetManual,
+						// ENH-237 OD9: the demo refresh scaffolds the project's own preset
+						// (recorded or detected); a fresh demo uses manual. Runner assets
+						// for a bats/playwright project are restored by this Init; demo also
+						// brings its own _demo/adapters/ scripts.
+						Preset:      demoPreset,
 						Force:       forceFlag,
+						DeferConfig: true, // DemoSeed writes the single config
 					}
 					initResult, err := scaffold.Init(initOpts)
 					if err != nil {
@@ -322,22 +446,30 @@ re-run init.`,
 						return output.AsDisplayed(err)
 					}
 
-					demoResult, err := scaffold.DemoSeed(cwd, forceFlag)
+					demoResult, err := scaffold.DemoSeed(cwd, scaffold.DemoOptions{
+						Force:           forceFlag,
+						Name:            name,
+						Repo:            repo,
+						NameOverride:    nameOverride,
+						RepoOverride:    repoOverride,
+						GuidanceSet:     guidanceSet,
+						Preset:          demoPreset,
+						WriteBackPreset: demoWriteBack,
+						// Init ran just above (fresh / --force --demo), so it already
+						// emitted the one unsafe-.gitignore warning; DemoSeed stays silent.
+						GeneralGitignoreRan: true,
+					})
 					if err != nil {
 						output.Errorf(err.Error(), "")
 						return output.AsDisplayed(err)
 					}
-					if guidanceOffFlag {
-						cfg, loadErr := config.LoadFromFile(configPath)
-						if loadErr == nil {
-							cfg.Guidance = false
-							_ = config.WriteConfig(configPath, cfg)
-						}
-					}
 					// Fresh init+demo: show the same completion banner and no-origin
 					// guidance as normal init, reflecting the just-inferred repo value.
-					// BUG-203: surface the gtms.config backup Init took under --force.
-					formatDemoOutput(cwd, name, repo, true, initResult, demoResult, !guidanceOffFlag)
+					// An existing --force --demo shows no fresh banner. Init's scaffold
+					// upgrade notes and .gitignore / containment warnings are surfaced
+					// via initResult (the config backup lives on demoResult now).
+					showProject := !configExists
+					formatDemoOutput(cwd, name, repo, showProject, demoPreset, demoPresetSource, demoPresetSourceDetail, initResult, demoResult, !guidanceOffFlag)
 					return nil
 				}
 			}
@@ -347,7 +479,7 @@ re-run init.`,
 			// Validate: no existing config unless --force
 			if _, err := os.Stat(configPath); err == nil && !forceFlag {
 				output.Errorf("gtms.config already exists in this directory.",
-					"Use --force to overwrite, or edit the existing config.")
+					"Use --force to merge new keys into the existing config (your file is kept), or edit it directly.")
 				return output.AsDisplayed(fmt.Errorf("gtms.config already exists"))
 			}
 
@@ -385,6 +517,31 @@ re-run init.`,
 				return output.AsDisplayed(fmt.Errorf("unknown preset '%s'", presetFlag))
 			}
 
+			// ENH-237: on `gtms init --force --preset <p>` over an EXISTING config (R3),
+			// resolve the project's preset before any change so a mismatched --preset
+			// (OD6) or an invalid recorded value (OD1) is refused up front, and a project
+			// without the field records the resolved preset (OD2). The bare-`--force`
+			// branch already resolved (presetResolved); a fresh route (no config) does not
+			// resolve -- it records the field through the whole-config write.
+			if !presetResolved {
+				if _, statErr := os.Stat(configPath); statErr == nil && forceFlag {
+					res, rErr := scaffold.ResolvePresetForInit(cwd, presetFlag)
+					if rErr != nil {
+						output.Errorf(rErr.Error(), "")
+						return output.AsDisplayed(rErr)
+					}
+					if refErr := res.RefusalError(false); refErr != nil {
+						output.Errorf(refErr.Error(), "")
+						return output.AsDisplayed(refErr)
+					}
+					presetFlag = res.Preset
+					presetWriteBack = res.WriteBack
+					presetSource = res.Source
+					presetSourceDetail = res.SourceDetail
+					presetConflictNote = res.ConflictNote
+				}
+			}
+
 			// Infer defaults
 			name := nameFlag
 			if name == "" {
@@ -396,13 +553,20 @@ re-run init.`,
 				repo = git.InferRepo(ctx, cwd, config.NoOriginRepo)
 			}
 
-			// Run scaffolding
+			// Run scaffolding. ENH-238: the guidance flag and any --name/--repo
+			// override are folded into Init's single config write (OD8/OD13); an
+			// existing config under --force is merged, not rewritten.
 			opts := scaffold.Options{
-				ProjectRoot: cwd,
-				Name:        name,
-				Repo:        repo,
-				Preset:      presetFlag,
-				Force:       forceFlag,
+				ProjectRoot:     cwd,
+				Name:            name,
+				Repo:            repo,
+				Preset:          presetFlag,
+				Force:           forceFlag,
+				NameOverride:    nameOverride,
+				RepoOverride:    repoOverride,
+				GuidanceSet:     guidanceSet,
+				WriteBackPreset: presetWriteBack,
+				PresetSource:    presetSource,
 			}
 
 			result, err := scaffold.Init(opts)
@@ -411,20 +575,16 @@ re-run init.`,
 				return output.AsDisplayed(err)
 			}
 
-			// If guidance flag was passed during first init, update the config
-			if guidanceOffFlag || guidanceOnFlag {
-				cfg, loadErr := config.LoadFromFile(configPath)
-				if loadErr == nil {
-					cfg.Guidance = !guidanceOffFlag
-					_ = config.WriteConfig(configPath, cfg)
-				}
+			// ENH-237 OD4: when --preset settled a detection conflict, print it as a note.
+			if presetConflictNote != "" {
+				fmt.Fprintf(os.Stderr, "  Note: %s\n", presetConflictNote)
 			}
 
 			// Determine guidance state for this output
 			isGuidanceEnabled := !guidanceOffFlag
 
 			// Print success output
-			formatInitOutput(cwd, name, repo, presetFlag, result, isGuidanceEnabled)
+			formatInitOutput(cwd, name, repo, presetFlag, presetSource, presetSourceDetail, result, isGuidanceEnabled)
 
 			return nil
 		},
@@ -434,7 +594,7 @@ re-run init.`,
 	cmd.Flags().StringVar(&repoFlag, "repo", "", "Repository path, e.g. org/repo (default: inferred from the origin remote; stores no-origin-remote when origin is unavailable)")
 	cmd.Flags().StringVar(&presetFlag, "preset", "", "Workflow preset: manual, bats, playwright")
 	cmd.Flags().BoolVar(&presetsFlag, "presets", false, "List available presets and exit")
-	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite existing config (saved first as gtms.config.bak, .bak.2, ...) or allow nested project creation; in an existing project also upgrade pristine recognised older shipped scaffold files, per route: every route refreshes the common files; --preset bats adds bats-runner.sh (v0.3.0 to v0.3.2; the v0.2.0 runner is not recognised) and the BATS template; --preset playwright adds playwright-runner.sh; --demo adds _demo/adapters/create-demo.sh and no BATS or Playwright files (a current file is skipped; an edited or unrecognised one is kept, the shipped version written beside it as .gtms-new)")
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Merge new keys into an existing gtms.config (your file is kept; a backup is written only when the merge changes it, as gtms.config.bak, .bak.2, ...) or allow nested project creation; in an existing project also upgrade pristine recognised older shipped scaffold files, per route: every route refreshes the common files, which include the six create, prime and execute scripts; --preset bats adds bats-runner.sh and the TAP classifier bats-tap.sh (both recognised for v0.3.0 to v0.4.1; the v0.2.0 runner and classifier are not recognised, so a v0.2.0 project keeps both and the corrected files are written beside them to apply by hand) and the BATS template; --preset playwright adds playwright-runner.sh; --demo adds the three demo scripts under _demo/adapters/ (create-demo.sh, automate-demo-sh.sh, automate-demo-cmd.sh) and no BATS or Playwright files (a current file is skipped; an edited or unrecognised one is kept, the shipped version written beside it as .gtms-new)")
 	cmd.Flags().BoolVar(&guidanceOffFlag, "guidance-off", false, "Disable post-command guidance messages (updates gtms.config)")
 	cmd.Flags().BoolVar(&guidanceOnFlag, "guidance-on", false, "Re-enable post-command guidance messages (updates gtms.config)")
 	cmd.Flags().BoolVar(&demoFlag, "demo", false, "Seed demo data for learning the GTMS pipeline (not combinable with --preset)")
@@ -451,6 +611,69 @@ func printPresetList(w *os.File) {
 	}
 	fmt.Fprintf(w, "\nUsage:\n")
 	fmt.Fprintf(w, "  gtms init --preset <name>     Scaffold a GTMS project with the named preset\n")
+}
+
+// presetSourceLine returns the ENH-237 OD12 indented line that follows the exact
+// `Preset:` line, or "" for a fresh passed preset (no line). A detected preset that was
+// merged in place says it is now recorded; one that could only go to the companion says
+// it is proposed there and must NOT say "recorded" (AC16).
+func presetSourceLine(presetSource, detail, companion string) string {
+	// A preset settled by an explicit --preset (a conflict or undetectable project) was
+	// passed, not detected, so OD12 says the line must not claim "detected".
+	passed := detail == "set by --preset"
+	parenthetical := ""
+	if detail != "" {
+		parenthetical = " (" + detail + ")"
+	}
+	switch presetSource {
+	case scaffold.PresetSourceDetected:
+		if companion != "" {
+			if passed {
+				return fmt.Sprintf("project.preset is proposed in %s.", companion)
+			}
+			return fmt.Sprintf("Detected from gtms.config%s; project.preset is proposed in %s.", parenthetical, companion)
+		}
+		if passed {
+			return "Now recorded as project.preset (set by --preset)."
+		}
+		return fmt.Sprintf("Detected from gtms.config%s; now recorded as project.preset.", parenthetical)
+	case scaffold.PresetSourceRecorded:
+		return "Recorded in gtms.config."
+	default:
+		return ""
+	}
+}
+
+// printPlainInitPresetMessage prints the plain `gtms init` message for an existing
+// project (ENH-237 OD5/OD12). It never refuses: it names the preset and the refresh
+// command, or says the preset cannot be told, or names an invalid field value, then
+// keeps the re-init recipe and the agent-snippet CTA. Everything is written to stderr
+// so stdout stays clean on this no-mutation path.
+func printPlainInitPresetMessage(cwd string, res scaffold.PresetResolution, resErr error) {
+	switch {
+	case resErr != nil:
+		// CLAUDE-001: a read/parse/validation/parent failure must not make plain init
+		// exit non-zero. Report it informationally and keep going (exit 0, no mutation).
+		fmt.Fprintf(os.Stderr, "This project is already initialized.\n\n")
+		fmt.Fprintf(os.Stderr, "The project's preset could not be determined: %s\n", resErr.Error())
+	case res.Decided():
+		fmt.Fprintf(os.Stderr, "This project is already initialized (preset: %s).\n\n", res.Preset)
+		fmt.Fprintf(os.Stderr, "Run 'gtms init --force' to refresh it.\n")
+	default:
+		// Undecided (invalid value, conflict or undetectable): reuse the OD12 refusal
+		// text as an informational message, so the user gets the same recovery command.
+		fmt.Fprintf(os.Stderr, "This project is already initialized.\n\n")
+		if refErr := res.RefusalError(false); refErr != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", refErr.Error())
+		}
+	}
+	fmt.Fprintf(os.Stderr, "\nTo choose a different preset, remove gtms.config and generated scaffold assets, then re-run 'gtms init --preset <name>'.\n")
+	// ENH-183 / BUG-207: name the snippet under the active GTMS folder.
+	snippetParent := "gtms"
+	if pn, pErr := config.FindParentDir(cwd); pErr == nil {
+		snippetParent = pn
+	}
+	fmt.Fprintf(os.Stderr, "\n%s Wire your AI agent in: paste %s/AGENTS-SNIPPET.md into your CLAUDE.md / AGENTS.md\n", output.IconPending, snippetParent)
 }
 
 // noOriginBannerLabel is the friendly parenthetical shown in project banners in
@@ -484,12 +707,18 @@ func printProjectCompletionBanner(name, repo string) {
 }
 
 // formatInitOutput prints the success summary after initialisation.
-func formatInitOutput(root, name, repo, preset string, result *scaffold.Result, guidanceEnabled bool) {
+func formatInitOutput(root, name, repo, preset, presetSource, presetSourceDetail string, result *scaffold.Result, guidanceEnabled bool) {
 	// AC #26: Preset: <name> within first three output lines, exact match
 	// (BUG-111 specs tc-0283b006, tc-a575fc7a, tc-dbf2bec3 all require a line
 	// that exactly matches "Preset: <name>", no leading indent).
 	fmt.Printf("%s GTMS initialised in %s\n", output.IconComplete, root)
 	fmt.Printf("Preset: %s\n", preset)
+	// ENH-237 OD12/AC20: an indented source line directly after the exact Preset:
+	// line says where the preset came from when it was recorded or detected. A fresh
+	// init with a passed --preset prints no such line.
+	if line := presetSourceLine(presetSource, presetSourceDetail, result.ConfigCompanion); line != "" {
+		fmt.Printf("    %s\n", line)
+	}
 	printProjectCompletionBanner(name, repo)
 	fmt.Println()
 
@@ -531,7 +760,11 @@ func formatInitOutput(root, name, repo, preset string, result *scaffold.Result, 
 		}
 	}
 	fmt.Println("  Created:")
-	fmt.Println("    gtms.config")
+	// ENH-238 OD17: gtms.config is listed under Created: only on a fresh route;
+	// an existing config that was merged is reported in the Updated block instead.
+	if result.ConfigCreatedFresh {
+		fmt.Println("    gtms.config")
+	}
 	// The active parent and its sentinel are validated contained before any
 	// mutation (resolveActiveParent); if they resolved outside, init already
 	// exited non-zero, so these always print on a successful run.
@@ -613,11 +846,9 @@ func formatInitOutput(root, name, repo, preset string, result *scaffold.Result, 
 		}
 	}
 
-	// BUG-203: name the gtms.config backup --force took before rewriting it, so the user
-	// can recover their customised config.
-	if result.ConfigBackup != "" {
-		fmt.Printf("\n  Saved your previous gtms.config to %s before rewriting it.\n", result.ConfigBackup)
-	}
+	// ENH-238 OD17: when an existing gtms.config was merged, report the Updated
+	// block (added keys, changed values, overrides, remaps, stale notes, backup).
+	printConfigMergeReport(result)
 
 	// Show warnings (actionable; rendered with ! glyph).
 	if len(result.Warnings) > 0 {
@@ -638,7 +869,7 @@ func formatInitOutput(root, name, repo, preset string, result *scaffold.Result, 
 	}
 
 	// Print guidance block
-	printGuidance(os.Stderr, "init", whatHappenedInit(result), root, guidanceEnabled)
+	printGuidance(os.Stderr, "init", whatHappenedInit(result), root, guidanceEnabled, nil)
 
 	// ENH-183: Trailing CTA pointer to the agent-instructions snippet.
 	// This is the absolute last line of init output -- after guidance footer --
@@ -659,17 +890,35 @@ func formatInitOutput(root, name, repo, preset string, result *scaffold.Result, 
 // banner (and no-origin guidance) as normal init. The existing-config
 // demo-merge path passes showProject=false: it did not run a fresh inference,
 // so it prints no project banner (unchanged behaviour).
-func formatDemoOutput(root, name, repo string, showProject bool, initResult *scaffold.Result, result *scaffold.DemoSeedResult, guidanceEnabled bool) {
+func formatDemoOutput(root, name, repo string, showProject bool, preset, presetSource, presetSourceDetail string, initResult *scaffold.Result, result *scaffold.DemoSeedResult, guidanceEnabled bool) {
 	fmt.Printf("%s Demo data seeded in %s\n", output.IconComplete, root)
 	fmt.Println()
+
+	// ENH-237 OD12/AC20/CODEX-002: on --force --demo over an existing project the preset
+	// was recorded or detected, so show the exact Preset line and the source line (the
+	// companion route says project.preset is proposed, not recorded). A fresh --demo
+	// records manual as a passed preset, so no source line prints and the demo header is
+	// unchanged.
+	if line := presetSourceLine(presetSource, presetSourceDetail, result.ConfigCompanion); line != "" {
+		fmt.Printf("Preset: %s\n", preset)
+		fmt.Printf("    %s\n", line)
+		fmt.Println()
+	}
 
 	if showProject {
 		printProjectCompletionBanner(name, repo)
 		fmt.Println()
 	}
 
-	if len(result.FilesCreated) > 0 {
+	// CODEX-004: a fresh route always creates gtms.config, so the Created: block
+	// must print when ConfigCreatedFresh even if every demo asset already existed
+	// and FilesCreated is empty (fresh-route output contract).
+	if result.ConfigCreatedFresh || len(result.FilesCreated) > 0 {
 		fmt.Println("  Created:")
+		// ENH-238 OD17: on a fresh demo gtms.config is listed under Created.
+		if result.ConfigCreatedFresh {
+			fmt.Println("    gtms.config")
+		}
 		for _, f := range result.FilesCreated {
 			fmt.Printf("    %s\n", f)
 		}
@@ -680,25 +929,19 @@ func formatDemoOutput(root, name, repo string, showProject bool, initResult *sca
 			fmt.Printf("    %s\n", f)
 		}
 	}
-	if result.ConfigModified {
-		fmt.Println("  Updated: gtms.config (demo adapters added)")
-	}
 	if result.GuidanceModified {
 		fmt.Println("  Updated: .gtms/guidance.yaml (demo guidance)")
 	}
 
-	// BUG-203: name the gtms.config backup Init took under --force (the user-facing
-	// backup; DemoSeed's own backup of the regenerated config is silent).
-	if initResult != nil && initResult.ConfigBackup != "" {
-		fmt.Printf("\n  Saved your previous gtms.config to %s before rewriting it.\n", initResult.ConfigBackup)
-	}
+	// ENH-238 OD17: when an existing gtms.config was merged, report the Updated
+	// block (added demo keys, demo_seeded, overrides, stale notes, backup).
+	printMergeReportFields(result.ConfigChanged, result.ConfigAddedKeys, result.ConfigDemoSeeded,
+		result.ConfigOverrides, result.ConfigRemapped, result.ConfigStaleNotes, result.ConfigBackup)
 
-	// BUG-203 + REV-209 CLAUDE-003: surface BOTH Init's common-asset upgrade notes and
-	// .gtms-new companion warnings (the 11 preset producers under --force) AND the demo
-	// create-demo.sh upgrade note / conflict warning, the same way formatInitOutput does.
-	// Before this, formatDemoOutput dropped Init's Warnings/Notes, so a demo project with
-	// an edited v0.3.x template got a silent companion and nothing explained why create
-	// still emitted the pre-v2 header.
+	// Surface BOTH Init's scaffold-upgrade notes / .gitignore & containment
+	// warnings (on the fresh and --force --demo routes, where Init ran) and the
+	// demo create-demo.sh upgrade note / conflict warning, so a linked .gitignore
+	// or an edited v0.3.x template is still explained (tc-283bc123 / tc-6cb4d49a).
 	var warnings, notes []string
 	if initResult != nil {
 		warnings = append(warnings, initResult.Warnings...)
@@ -726,7 +969,52 @@ func formatDemoOutput(root, name, repo string, showProject bool, initResult *sca
 	// listing; this summary names no path.
 	whatHappened := fmt.Sprintf("Created %d demo files.", len(result.FilesCreated))
 
-	printGuidance(os.Stderr, "init", whatHappened, root, guidanceEnabled)
+	printGuidance(os.Stderr, "init", whatHappened, root, guidanceEnabled, nil)
+}
+
+// printConfigMergeReport prints the ENH-238 OD17 Updated block for a scaffold
+// Result (the preset routes).
+func printConfigMergeReport(r *scaffold.Result) {
+	printMergeReportFields(r.ConfigChanged, r.ConfigAddedKeys, r.ConfigDemoSeeded,
+		r.ConfigOverrides, r.ConfigRemapped, r.ConfigStaleNotes, r.ConfigBackup)
+}
+
+// printMergeReportFields renders the OD17 "Updated: gtms.config" block and the
+// OD7 stale-default notes. The block prints only when the config actually
+// changed (added keys, a changed value, an override, or a remap). The stale
+// notes print whenever a stale default exists, even when nothing else changed
+// (decision 27), so a refresh that changes nothing still surfaces them with no
+// Updated block and no backup. Only stable fragments are asserted by the specs
+// (decision 28): "Updated: gtms.config", each key path, "Note:", and the backup
+// file name; the surrounding wording is free.
+func printMergeReportFields(changed bool, added []string, demoSeeded bool, overrides, remapped, staleNotes []string, backup string) {
+	// CODEX-007: gate the Updated block strictly on the live-change flag. On the
+	// unsafe/invalid fallback only a companion is written (changed=false) even
+	// though the reporting fields were pre-populated, so keying off those would
+	// wrongly print "Updated: gtms.config" for a run that changed nothing in place.
+	// The companion path names the companion via a warning instead (OD17/AC34).
+	if changed {
+		fmt.Println()
+		fmt.Println("  Updated: gtms.config")
+		for _, k := range added {
+			fmt.Printf("    added %s\n", k)
+		}
+		if demoSeeded {
+			fmt.Println("    changed demo_seeded")
+		}
+		for _, o := range overrides {
+			fmt.Printf("    %s\n", o)
+		}
+		for _, rp := range remapped {
+			fmt.Printf("    remapped %s\n", rp)
+		}
+		if backup != "" {
+			fmt.Printf("    Saved your previous gtms.config to %s before updating it.\n", backup)
+		}
+	}
+	for _, n := range staleNotes {
+		fmt.Fprintf(os.Stderr, "  Note: %s keeps a value that matches an old shipped default which has since changed; review whether you still want it.\n", n)
+	}
 }
 
 // containsString reports whether s is present in slice.

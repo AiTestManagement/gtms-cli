@@ -97,6 +97,17 @@ func TestHelpText_ExecuteEnvExample(t *testing.T) {
 		"execute Long should contain a --env example")
 }
 
+// TestHelpText_PrimeEnvExample verifies prime --help shows a --env example (ENH-249 AC18).
+func TestHelpText_PrimeEnvExample(t *testing.T) {
+	cmd := newPrimeCmd()
+	assert.Contains(t, cmd.Long, "--env staging",
+		"prime Long should contain a --env example")
+	envFlag := cmd.Flags().Lookup("env")
+	require.NotNil(t, envFlag, "prime must register --env")
+	assert.Regexp(t, regexp.MustCompile(`(?i)must not hold a secret`), envFlag.Usage,
+		"prime --env help must say the value must not hold a secret")
+}
+
 // TestHelpText_UsageArgConsistency verifies commands that accept both a tc-id and a folder
 // use the standard "[test-case-id | folder]" syntax in their Usage line.
 // BUG-115: delete removed from this list -- it now uses <test-case-id | folder>
@@ -939,6 +950,7 @@ func TestENH180_SkillFencedBlocksResolveAgainstCobraTree(t *testing.T) {
 		{"gtms-tests-prime", readEmbeddedSkill(t, "skills/gtms-tests-prime/SKILL.md")},
 		{"gtms-tests-verify-intent", readEmbeddedSkill(t, "skills/gtms-tests-verify-intent/SKILL.md")},
 		{"gtms-okf-index", readEmbeddedSkill(t, "skills/gtms-okf-index/SKILL.md")},
+		{"gtms-compare", readEmbeddedSkill(t, "skills/gtms-compare/SKILL.md")},
 	}
 
 	for _, sf := range skillFiles {

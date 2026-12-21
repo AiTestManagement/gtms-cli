@@ -9,11 +9,31 @@
 // The critical subtlety: skipped tests share the "ok" prefix with passes.
 // Naive grep on "^ok" conflates the two, hiding regressions behind tool-
 // availability skips (see ENH-091).
+//
+// Skip marker rule (BUG-197, Owner Decision option 1): an "ok" line is a skip
+// when, and only when, it carries the skip marker -- a space, then "#", then a
+// space, then the word "skip" in any letter case, then either the end of the
+// line or a space. Whatever follows the marker is the reason; a titleless skip
+// line is "ok 10 # skip" (the space comes from after the test number). This is
+// the single rule the shell classifier adapters/lib/bats-tap.sh also applies,
+// so the Go path and the shell path agree on every line. Name and reason split
+// at the first valid marker: everything before it (after the number) is the
+// name, everything after it is the reason. Known leftover case: a passing test
+// whose title itself ends with, or contains, the marker in that exact form
+// (e.g. "plain title ends with # skip") is still read as a skip -- the TAP text
+// cannot tell it from a real skip with no reason. Quote the text ('# skip') or
+// reword the title to avoid it.
 package tapparse
 
 import (
+	"regexp"
 	"strings"
 )
+
+// skipMarker matches the BUG-197 skip marker: a space, "#", a space, "skip" in
+// any letter case, then a space or end of line. It is deliberately the same
+// rule as grep -Eqi ' # skip( |$)' in adapters/lib/bats-tap.sh.
+var skipMarker = regexp.MustCompile(`(?i) # skip( |$)`)
 
 // Result classifies a single TAP output line.
 type Result int
@@ -64,24 +84,28 @@ func Parse(line string) Line {
 	return Line{Result: Ignored}
 }
 
-// extractSkip checks if the rest of a TAP line (after "ok N") contains a
-// skip directive. Returns the test name, skip reason, and whether it's a skip.
+// extractSkip checks whether the rest of a TAP line (after "ok ", so the test
+// number is still present) carries a skip marker. It applies the BUG-197 marker
+// rule via skipMarker and splits name from reason at the first valid marker:
+// everything before the marker (after the number) is the name, everything after
+// it is the reason. Returns the test name, skip reason, and whether it's a skip.
 func extractSkip(rest string) (name, reason string, isSkip bool) {
-	// Find "# skip" (case-insensitive) in the line.
-	lower := strings.ToLower(rest)
-	idx := strings.Index(lower, "# skip")
-	if idx < 0 {
+	// Put back the space that followed "ok", so the marker is matched against
+	// the same text the shell classifier greps (the whole line). Without it a
+	// numberless "ok # skip" line would lose the space before "#" and read as a
+	// pass (REV-324 CLAUDE-001).
+	line := " " + rest
+	loc := skipMarker.FindStringIndex(line)
+	if loc == nil {
 		return "", "", false
 	}
 
-	// Everything before "# skip" is the test number + name.
-	before := strings.TrimSpace(rest[:idx])
-	name = stripNumber(before)
+	// Everything before the first marker is the test number + name.
+	name = stripNumber(strings.TrimSpace(line[:loc[0]]))
 
-	// Everything after "# skip" is the reason (skip the "# skip" prefix itself).
-	after := rest[idx+len("# skip"):]
-	// The reason may be separated by a space or nothing.
-	reason = strings.TrimSpace(after)
+	// Everything after the marker (the match consumes its trailing space, if
+	// any) is the reason.
+	reason = strings.TrimSpace(line[loc[1]:])
 
 	return name, reason, true
 }

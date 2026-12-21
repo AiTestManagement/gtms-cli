@@ -67,6 +67,12 @@ Repoint mode (reassign the stored execute adapter):
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := GetProjectRoot()
 
+			// ENH-275 Decision 10: refuse --framework agent before any wiring is written
+			// (covers standard-link, refresh and repoint, which all branch below).
+			if err := refuseReservedFramework(frameworkFlag); err != nil {
+				return err
+			}
+
 			// BUG-113: combine root-position and local-position --dry-run.
 			dry := IsDryRun() || localDryRun
 

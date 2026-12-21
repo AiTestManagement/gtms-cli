@@ -29,11 +29,13 @@ func bug203RecognisedAssets(t *testing.T) []PresetAsset {
 	t.Helper()
 	common, err := commonUpgradeableAssets()
 	require.NoError(t, err)
-	return append(common, PresetAsset{
-		RelPath: demoCreateScriptRelPath,
-		Content: demoCreateScript,
-		Perm:    0o755,
-	})
+	// BUG-215 Decision 5: the two demo automate scripts joined the upgrade path
+	// alongside the demo create adapter, so they are recognised assets too.
+	return append(common,
+		PresetAsset{RelPath: demoCreateScriptRelPath, Content: demoCreateScript, Perm: 0o755},
+		PresetAsset{RelPath: "_demo/adapters/automate-demo-sh.sh", Content: demoAutomateShScript, Perm: 0o755},
+		PresetAsset{RelPath: "_demo/adapters/automate-demo-cmd.sh", Content: demoAutomateCmdScript, Perm: 0o755},
+	)
 }
 
 // bug203DifferingPriorOf returns the first registered prior version of relPath that differs
@@ -225,9 +227,11 @@ func TestBUG203_InitForceUpgradesPristineV03xProject(t *testing.T) {
 	}
 	assert.NotContains(t, strings.Join(result.Warnings, "\n"), "differs from the shipped version")
 
-	// AC9: the user's config was backed up before --force rewrote it.
-	require.NotEmpty(t, result.ConfigBackup, "init --force must back up gtms.config")
-	assert.FileExists(t, filepath.Join(dir, result.ConfigBackup))
+	// ENH-238 OD11: only the scaffold files were edited, not gtms.config, so the
+	// config merge changes nothing and no backup is written (a backup is written
+	// only when the merge changes the config).
+	assert.Empty(t, result.ConfigBackup, "an unchanged config must not be backed up under ENH-238")
+	assert.NoFileExists(t, filepath.Join(dir, "gtms.config.bak"))
 }
 
 // TestBUG203_FreshInitReportsNoUpgradeArtefacts covers AC8 for a preset project: a first
@@ -267,22 +271,26 @@ func TestBUG203_ConfigBackupNeverOverwrites(t *testing.T) {
 	_, err := Init(Options{ProjectRoot: dir, Name: "cfg", Repo: "org/cfg", Preset: PresetManual})
 	require.NoError(t, err)
 
-	// Mark the user's config, then force-init: the backup must hold the marked config.
+	// Mark the user's config, then force-init with a --name override so the merge
+	// changes the config and writes a backup. ENH-238: the backup holds the user's
+	// original, and the merge KEEPS the user's comment (it is not a rewrite).
 	configPath := filepath.Join(dir, "gtms.config")
 	original := bug203Read(t, dir, "gtms.config") + "\n# team note: keep this line\n"
 	require.NoError(t, os.WriteFile(configPath, []byte(original), 0o644))
 
-	r1, err := Init(Options{ProjectRoot: dir, Name: "cfg", Repo: "org/cfg", Preset: PresetManual, Force: true})
+	first := "first"
+	r1, err := Init(Options{ProjectRoot: dir, Name: "cfg", Repo: "org/cfg", Preset: PresetManual, Force: true, NameOverride: &first})
 	require.NoError(t, err)
 	require.NotEmpty(t, r1.ConfigBackup)
 	firstBackup := filepath.Join(dir, r1.ConfigBackup)
 	assert.Equal(t, original, func() string { b, _ := os.ReadFile(firstBackup); return string(b) }(),
 		"the first backup must hold the user's original config")
-	assert.NotContains(t, bug203Read(t, dir, "gtms.config"), "# team note: keep this line",
-		"the config itself was rewritten")
+	assert.Contains(t, bug203Read(t, dir, "gtms.config"), "# team note: keep this line",
+		"ENH-238: the merge keeps the user's comment in the live config")
 
-	// A second forced init must not replace the first backup.
-	_, err = Init(Options{ProjectRoot: dir, Name: "cfg", Repo: "org/cfg", Preset: PresetManual, Force: true})
+	// A second forced init (another change) must not replace the first backup.
+	second := "second"
+	_, err = Init(Options{ProjectRoot: dir, Name: "cfg", Repo: "org/cfg", Preset: PresetManual, Force: true, NameOverride: &second})
 	require.NoError(t, err)
 	assert.Equal(t, original, func() string { b, _ := os.ReadFile(firstBackup); return string(b) }(),
 		"a second init --force must keep the first backup intact")
@@ -295,13 +303,13 @@ func TestBUG203_DemoForceUpgradesStaleCreateScript(t *testing.T) {
 	dir := initGitRepo(t)
 	_, err := Init(Options{ProjectRoot: dir, Name: "demo", Repo: "org/demo", Preset: PresetManual})
 	require.NoError(t, err)
-	_, err = DemoSeed(dir, false)
+	_, err = DemoSeed(dir, DemoOptions{})
 	require.NoError(t, err)
 
 	// Overwrite with the stale v0.3.x demo script.
 	bug203Write(t, dir, demoCreateScriptRelPath, bug203DifferingPriorOf(t, demoCreateScriptRelPath, demoCreateScript), 0o755)
 
-	result, err := DemoSeed(dir, true)
+	result, err := DemoSeed(dir, DemoOptions{Force: true})
 	require.NoError(t, err)
 	assert.Equal(t, demoCreateScript, bug203Read(t, dir, demoCreateScriptRelPath),
 		"a stale v0.3.x demo create script must be upgraded in place under --force")
@@ -309,7 +317,7 @@ func TestBUG203_DemoForceUpgradesStaleCreateScript(t *testing.T) {
 		"Upgraded "+demoCreateScriptRelPath+" to the current shipped version.")
 
 	// A second forced reseed leaves the now-current script alone (AC5).
-	result2, err := DemoSeed(dir, true)
+	result2, err := DemoSeed(dir, DemoOptions{Force: true})
 	require.NoError(t, err)
 	assert.NotContains(t, strings.Join(result2.Notes, "\n"), "Upgraded "+demoCreateScriptRelPath)
 	assert.Contains(t, result2.FilesSkipped, demoCreateScriptRelPath)
@@ -371,12 +379,17 @@ func TestBUG203_InitIgnoresConfigBak(t *testing.T) {
 		dir := initGitRepo(t)
 		// A pre-existing project whose .gitignore already carries the GTMS sentinel but NOT
 		// the backup pattern (as a project scaffolded before this fix would have).
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "gtms.config"), []byte("project:\n  name: x\n"), 0o644))
+		// ENH-238: a backup is written only when the merge changes gtms.config, and the
+		// bak pattern is ensured on that backup path (OD12). Use a --name override so the
+		// refresh genuinely changes the config and writes a backup.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "gtms.config"), []byte("project:\n  name: x\n  repo: org/x\n"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"),
 			[]byte(".gtms/\ngtms/execution/attachments/\ngtms/execution/logs/\n"), 0o644))
 
-		_, err := Init(Options{ProjectRoot: dir, Name: "x", Repo: "org/x", Preset: PresetManual, Force: true})
+		renamed := "renamed"
+		r, err := Init(Options{ProjectRoot: dir, Name: "x", Repo: "org/x", Preset: PresetManual, Force: true, NameOverride: &renamed})
 		require.NoError(t, err)
+		require.NotEmpty(t, r.ConfigBackup, "a --name override must change the config and write a backup")
 
 		gi, rerr := os.ReadFile(filepath.Join(dir, ".gitignore"))
 		require.NoError(t, rerr)

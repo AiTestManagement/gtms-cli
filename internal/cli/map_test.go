@@ -196,7 +196,10 @@ func TestRunMap_EmptyProject(t *testing.T) {
 
 	out := buf.String()
 	assert.Contains(t, out, "No test cases found.")
-	assert.Contains(t, out, "gtms create")
+	// BUG-236: the Next hint is guidance now -- it leaves stdout (to stderr with
+	// guidance on, silent with guidance off), so the stdout buffer no longer holds it.
+	assert.NotContains(t, out, "Next:")
+	assert.NotContains(t, out, "gtms create")
 }
 
 func TestRunMap_JSON_EmptyProject(t *testing.T) {
@@ -568,5 +571,8 @@ func TestRunMap_EmptyWithHint(t *testing.T) {
 
 	out := buf.String()
 	assert.Contains(t, out, "No test cases found.")
-	assert.Contains(t, out, "gtms create")
+	// BUG-236: the Next hint is guidance now -- it leaves stdout (to stderr with
+	// guidance on, silent with guidance off), so the stdout buffer no longer holds it.
+	assert.NotContains(t, out, "Next:")
+	assert.NotContains(t, out, "gtms create")
 }

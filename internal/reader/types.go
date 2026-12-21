@@ -3,7 +3,11 @@
 // to provide pipeline visibility without invoking external adapters.
 package reader
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/aitestmanagement/gtms-cli/internal/evidence"
+)
 
 // PipelineEntry represents the pipeline status of a single test case.
 //
@@ -27,13 +31,13 @@ import "encoding/json"
 // emits `null` for the empty case via a custom (Un)MarshalJSON — see
 // PipelineEntry.MarshalJSON / UnmarshalJSON below.
 type PipelineEntry struct {
-	TestCaseID        string           `json:"testcase"`
-	Slug              string           `json:"slug,omitempty"`
-	Title             string           `json:"title,omitempty"`
-	CreateStatus      string           `json:"create_status,omitempty"`
-	Wired             bool             `json:"wired"`
-	ManualReady       bool             `json:"manual_ready"`
-	SelectedFramework string           `json:"-"` // emitted via (Un)MarshalJSON as `selected_framework: null|string`
+	TestCaseID        string `json:"testcase"`
+	Slug              string `json:"slug,omitempty"`
+	Title             string `json:"title,omitempty"`
+	CreateStatus      string `json:"create_status,omitempty"`
+	Wired             bool   `json:"wired"`
+	ManualReady       bool   `json:"manual_ready"`
+	SelectedFramework string `json:"-"` // emitted via (Un)MarshalJSON as `selected_framework: null|string`
 	// RequestedFramework is the EXPLICITLY requested framework for this view
 	// (the --framework flag), carried for applyTaskStatus so it can tell a manual
 	// view from an unmatched non-manual view (BUG-210 / REV-273). It is only set
@@ -59,14 +63,83 @@ type PipelineEntry struct {
 	LastResult            string   `json:"-"`
 	LastResultDate        string   `json:"-"`
 	LastRunAt             string   `json:"-"`
+	LastRecordedHere      string   `json:"-"` // ENH-254: recorded time of the displayed result, set only when it differs from LastRunAt (the time the test ran); drives the detail EXECUTE-line "loaded" marker
+	Run                   string   `json:"-"` // ENH-240: run label of the displayed result; copied to the detail entry's EXECUTE line
 	Framework             string   `json:"-"`
+	// ENH-170 text-renderer carriers (json:"-"): Label is the bracket text for the
+	// LAST RESULT column ("manual" | "agent" | "<fw>" | "<fw>, imported"); RunKind is
+	// the selected row's kind, which makes the AUTOMATE column read "agent". Taken
+	// from the framework entry that matches Framework (the row's framework).
+	Label                 string   `json:"-"`
+	RunKind               string   `json:"-"`
 	Stale                 bool     `json:"-"`
 	StaleTestCaseHash     bool     `json:"-"`
 	ManualCoverage        string   `json:"-"`
+	// ManualStateMark (ENH-253, json:"-") is the row/EXECUTE-line not-recorded marker
+	// for a prime-path result the row SHOWS: "not recorded" (filled), "recording not
+	// known" (unknown), or "" (prepared/recorded, a filtered-out row, or a row that
+	// shows a non-manual result). The reader gates it so the CLI stays thin.
+	ManualStateMark       string   `json:"-"`
 	AvailableFrameworks   []string `json:"-"`
 	DriftDetected         bool     `json:"-"`
 	DriftDetectedAt       string   `json:"-"`
 	TestCaseHashAtExecute string   `json:"-"`
+	// SpecChangedSinceRecorded (ENH-252, json:"-") records WHY DriftDetected was set: true
+	// only for the later-edit cause (a `recorded` prime-path result with no execute-time
+	// drift lines whose stored hash differs from the current spec). It never reaches JSON --
+	// the JSON contract carries only drift_detected and its two optional fields. The CLI
+	// plain detail renderer reads it to word the drift line "test case spec changed since
+	// this result was recorded"; execute-time drift (this flag false) keeps its timestamp,
+	// or "unknown" when the stored drift carries no drift-detected-at. Set only in the plain
+	// view's ENH-252 branch (buildPipelineEntry), so it is never true in the by-run view.
+	SpecChangedSinceRecorded bool `json:"-"`
+	// FilteredOut (ENH-275) marks a row an explicit run-kind or script --framework filter
+	// does not select: the screen shows a dash and the folder summary does not count it.
+	// status --json conveys the same through selected_framework (null when filtered out). It
+	// is never set in the default (no --framework) view.
+	FilteredOut bool `json:"-"`
+	// Map{LastResult,ExecuteStatus,AutomateStatus} (ENH-275, json:"-") are the UNFILTERED
+	// task-applied short fields -- the values the no-filter view shows. The carriers above are
+	// FILTERED (they drive the status/detail screen and the folder-summary counts, where an
+	// execute task the --framework filter does not show is left out before precedence); these
+	// stay as-today so gtms map --json keeps each test case's last_result / execute_status /
+	// automate_status under every filter (Decision 11). Set by applyTaskStatus.
+	MapLastResult     string `json:"-"`
+	MapExecuteStatus  string `json:"-"`
+	MapAutomateStatus string `json:"-"`
+	// HasInFlightTask (ENH-275, json:"-") records that the test case has a pending or
+	// in-progress execute task the --framework filter selects (inFlightTaskCounts). The folder
+	// summary's in_flight counts it, independently of ExecuteStatus -- a pending task over an
+	// earlier result leaves ExecuteStatus at the result but is still a queued run (Decision 11).
+	HasInFlightTask bool `json:"-"`
+	// HasActivePrimePathExecute (BUG-236, json:"-") records that the test case has a pending or
+	// in-progress Mode-3 (prime-path) execute task, regardless of the --framework filter. It is
+	// set uniformly because inFlightTaskCounts never counts a prime-path task under
+	// --framework agent, and applyTaskStatus hides/reverts the in-flight prime-path lifecycle
+	// under agent -- so neither HasInFlightTask nor ExecuteStatus is a reliable "being run"
+	// signal there. The status Next hint leaves such a row out of its working (Decision 13): a
+	// test being run is not a test that needs priming. Set by applyTaskStatus; changes no JSON.
+	HasActivePrimePathExecute bool `json:"-"`
+
+	// MissingFiles (BUG-245, json:"-") are the in-scope LINKED (Wired) frameworks whose
+	// linked test file is missing on disk, in framework-name order. Empty on a FilteredOut
+	// row and when nothing in scope is missing. The synthesized manual/prime entry
+	// (Wired:false) is never counted -- it has no link record (AC11). Scope follows the
+	// --framework filter (Decision 2). Set by computeMissingFiles.
+	MissingFiles []MissingArtefactFramework `json:"-"`
+	// NameMissingFiles (BUG-245, json:"-") is true when the mark must list the framework
+	// names: the test case is linked to two or more frameworks AND no explicit --framework
+	// was given (Decision 3). Otherwise the mark is the bare "[missing file]".
+	NameMissingFiles bool `json:"-"`
+}
+
+// MissingArtefactFramework names one in-scope linked (wired) framework whose linked
+// test file is missing on disk (BUG-245). Framework is its name; Artefact is its
+// linked path (used by the status card's "Missing file:" line). It never reaches
+// JSON -- the fields it feeds are all json:"-".
+type MissingArtefactFramework struct {
+	Framework string
+	Artefact  string
 }
 
 // MarshalJSON emits the ENH-146 per-TC contract. SelectedFramework
@@ -134,6 +207,11 @@ type FrameworkEntry struct {
 	// .gtms/results/ for (testcase, framework). nil/empty when no
 	// terminal result is joined.
 	LastExecutedHere string `json:"last_executed_here,omitempty"`
+	// LastRecordedHere is when GTMS recorded the latest result (ENH-254 Decision 5). It is
+	// present only when it differs from LastExecutedHere (the time the test ran) -- i.e. for a
+	// loaded result whose supplied time differs from its recorded time -- so a live run is
+	// byte-identical to before this change.
+	LastRecordedHere string `json:"last_recorded_here,omitempty"`
 	LastStatusHere   string `json:"last_status_here,omitempty"` // "complete" | "error" | ""
 	LastResultHere   string `json:"last_result_here,omitempty"` // "pass" | "fail" | "skip" | "error" | ""
 	GitCommit        string `json:"git_commit,omitempty"`
@@ -144,6 +222,22 @@ type FrameworkEntry struct {
 	LogExcerpt  string `json:"log_excerpt,omitempty"`
 	ExecutedBy  string `json:"executed_by,omitempty"`
 	Environment string `json:"environment,omitempty"`
+	Run         string `json:"run,omitempty"` // ENH-240: run label of the latest finished result; omitted when none
+	// ENH-170: how this result was run -- "person" | "agent" | "script" | "import"
+	// (Decision 10). Worked out by classifyRun from the recording adapter. Omitted
+	// when the kind is not known (no committed record matched in the plain view, or a
+	// result recorded under framework manual by an adapter outside the four). Additive
+	// and derived: nothing stored changes (Decision 2, AC13).
+	RunKind string `json:"run_kind,omitempty"`
+
+	// ENH-253: the recording state of a prime-path result file -- "prepared" |
+	// "filled" | "recorded" | "unknown" (Decision 2). Set only on the `manual`
+	// framework entry, in the plain views (gtms status single/folder/-r and gtms
+	// map, and their --json); present whenever a result file exists. The by-run
+	// views carry no state (Decision 7), so it is empty there. Derived from the
+	// content match (BUG-258) and the per-command index (BUG-253) -- nothing stored
+	// changes.
+	ManualResultState string `json:"manual_result_state,omitempty"`
 
 	// ENH-202: the triage classification for THIS (test case, framework) pair,
 	// nested here so it can never be attributed to a sibling framework. nil when
@@ -152,6 +246,15 @@ type FrameworkEntry struct {
 	// Populated by AttachTriage (internal/reader/triage_visibility.go); the CLI
 	// gates whether it also renders in human output.
 	Triage *FrameworkTriage `json:"triage,omitempty"`
+
+	// ENH-265: Evidence is the manual result's steps and notes shown for a single
+	// test case under --run (Decisions 6/7). It rides the manual framework entry
+	// and is set only by the --run single-test-case detail path
+	// (AttachEvidenceToDetailForRun): nil (key omitted) in every other view
+	// (AC15); the Null() sentinel (JSON null) for a shown manual result with no
+	// copy (AC14); a full object for a readable copy (AC12); or {path,error} for a
+	// broken one (AC18).
+	Evidence *evidence.Evidence `json:"evidence,omitempty"`
 }
 
 // FrameworkTriage is the ENH-202 triage object nested under a FrameworkEntry.
@@ -160,8 +263,11 @@ type FrameworkEntry struct {
 // already sits under the framework entry it describes, so those would only
 // invite cross-framework confusion.
 type FrameworkTriage struct {
-	Value        string                  `json:"value"`
-	Label        string                  `json:"label,omitempty"`
+	Value string `json:"value"`
+	Label string `json:"label,omitempty"`
+	// Run is the note's run (ENH-257); present only when the note has one, so a
+	// no-run note's triage object omits it.
+	Run          string                  `json:"run,omitempty"`
 	Status       string                  `json:"status"`
 	Summary      string                  `json:"summary,omitempty"`
 	Defect       string                  `json:"defect,omitempty"`
@@ -253,6 +359,11 @@ type PipelineDetailEntry struct {
 	DriftDetected         bool   `json:"drift_detected,omitempty"`
 	DriftDetectedAt       string `json:"drift_detected_at,omitempty"`
 	TestCaseHashAtExecute string `json:"test_case_hash_at_execute,omitempty"`
+	// SpecChangedSinceRecorded (ENH-252, json:"-") mirrors the PipelineEntry carrier: it
+	// records that DriftDetected was set by the later-edit cause, so the CLI plain detail
+	// renderer words the line "test case spec changed since this result was recorded"
+	// rather than a timestamp or "unknown". Never serialised.
+	SpecChangedSinceRecorded bool `json:"-"`
 
 	// --- Legacy Go-internal carriers (json:"-") ---
 	// These power the CLI text renderer in internal/cli/status.go's
@@ -266,10 +377,27 @@ type PipelineDetailEntry struct {
 	ArtefactPath        string   `json:"-"`
 	LastRunPath         string   `json:"-"`
 	LastRunAt           string   `json:"-"`
+	// ENH-170 detail-view carriers (json:"-"): Label is the EXECUTE-line bracket
+	// text; RunKind drives the "Agent testing" AUTOMATE wording; RunBy is the name
+	// shown on the one "Run by:" line (from the committed record only, Decision 18),
+	// empty when no name is known or the kind is not known.
+	Label               string   `json:"-"`
+	RunKind             string   `json:"-"`
+	RunBy               string   `json:"-"`
+	LastRecordedHere    string   `json:"-"` // ENH-254: recorded time of the displayed result, set only when it differs from LastRunAt; drives the EXECUTE-line "loaded" marker
+	Run                 string   `json:"-"` // ENH-240: run label of the displayed result; rendered on the EXECUTE line when non-empty
+	Environment         string   `json:"-"` // ENH-249: environment of the displayed result; rendered on the EXECUTE line (after the run) when non-empty. JSON carries it via FrameworkEntry.Environment, not here.
 	Stale               bool     `json:"-"`
 	StaleTestCaseHash   bool     `json:"-"`
 	ManualCoverage      string   `json:"-"`
+	ManualStateMark     string   `json:"-"` // ENH-253: "not recorded" | "recording not known" | "" for the single-view EXECUTE-line suffix
 	AvailableFrameworks []string `json:"-"`
+	FilteredOut         bool     `json:"-"` // ENH-275: the --framework filter does not select this view (screen shows dashes)
+	// MissingFiles (BUG-245, json:"-") are the in-scope linked frameworks whose file is
+	// missing, in framework-name order (copied from the PipelineEntry). The card uses it to
+	// end the shown framework's "Automation:" line with " (file missing)" and to print a
+	// "Missing file:" line for each OTHER in-scope linked framework whose file is missing.
+	MissingFiles []MissingArtefactFramework `json:"-"`
 }
 
 // MarshalJSON emits the ENH-146 per-TC detail contract. SelectedFramework
@@ -410,6 +538,13 @@ type FolderSummaryEntry struct {
 	// ENH-134: manual-coverage sub-state counts.
 	ManualPrepared int `json:"manual_prepared,omitempty"`
 	ManualRecorded int `json:"manual_recorded,omitempty"`
+	// ENH-253: the two new recording-state counts of the plain folder summary.
+	// manual_recorded above now counts only truly recorded results; manual_filled
+	// counts typed-in-but-not-recorded results and manual_unknown counts results
+	// whose recording cannot be established. Each is left out when zero (Decision 4).
+	// They are NOT added to the --run / --no-run summary (AC13a).
+	ManualFilled  int `json:"manual_filled,omitempty"`
+	ManualUnknown int `json:"manual_unknown,omitempty"`
 	// ENH-202: per-folder count of test cases with at least one applicable
 	// active triage classification (deduped once per TC, framework-aware).
 	// It is a *int and json-omitempty so the ROOT status-summary JSON gains
@@ -437,6 +572,10 @@ type GapsFolderSummaryEntry struct {
 	// ENH-134: manual-coverage sub-state counts.
 	ManualPrepared int `json:"manual_prepared,omitempty"`
 	ManualRecorded int `json:"manual_recorded,omitempty"`
+	// ENH-253: recording-state counts, following the same correction as the status
+	// folder summary so gaps, status and map never disagree (Decision 4 / AC17).
+	ManualFilled  int `json:"manual_filled,omitempty"`
+	ManualUnknown int `json:"manual_unknown,omitempty"`
 	// ENH-117: count of TCs with stale testcase-hash.
 	StaleTestCaseHash int `json:"stale_testcase_hash,omitempty"`
 	// BUG-079: count of TCs with drift-detected: true in their manual result file.
@@ -581,6 +720,9 @@ type MapEntry struct {
 	Stale          bool   `json:"stale,omitempty"`
 	// ENH-134: manual-coverage sub-state (same semantics as PipelineEntry).
 	ManualCoverage string `json:"manual_coverage,omitempty"`
+	// ManualStateMark (ENH-253, json:"-") is the row not-recorded marker for a
+	// prime-path result the map row shows: "not recorded" | "recording not known" | "".
+	ManualStateMark string `json:"-"`
 	// BUG-043: frameworks available across all automation records for this TC.
 	AvailableFrameworks []string `json:"available_frameworks,omitempty"`
 	// BUG-079: drift diagnostic fields (same semantics as PipelineEntry).
@@ -593,6 +735,33 @@ type MapEntry struct {
 	ManualReady       bool             `json:"manual_ready"`
 	SelectedFramework string           `json:"-"` // emitted via (Un)MarshalJSON as `selected_framework: null|string`
 	Frameworks        []FrameworkEntry `json:"frameworks"`
+
+	// ENH-170 text-renderer carrier (json:"-"): the row's kind, so the AUTOMATE
+	// stage reads "agent" for an agent's result. automate_status stays "manual" in
+	// --json (AC13); run_kind is carried on the framework entry inside Frameworks[].
+	RunKind string `json:"-"`
+
+	// FilteredOut (ENH-275, json:"-"): the row is not selected by an explicit --framework
+	// filter, so the map SCREEN shows a dash for it; last_result / execute_status /
+	// automate_status above stay UNFILTERED so map --json keeps them (Decision 11).
+	FilteredOut bool `json:"-"`
+
+	// MissingFiles / NameMissingFiles (BUG-245, json:"-"): the missing-file mark carriers,
+	// copied from the PipelineEntry this MapEntry was built from, so the map EXECUTE cell
+	// carries the same "[missing file]" mark as the status LAST RESULT cell. json:"-" so
+	// map --json is unchanged (AC12).
+	MissingFiles     []MissingArtefactFramework `json:"-"`
+	NameMissingFiles bool                       `json:"-"`
+
+	// FrameworkTag (BUG-235, json:"-") names the frameworks that produced the EXECUTE
+	// icon's worst recorded result, in framework-name order. It is non-empty ONLY when the
+	// row is linked to two or more wired frameworks, no explicit --framework filter is in
+	// force, the icon shows a recorded result (not "—"), and the task state did not change
+	// the icon away from that recorded result (Decision 4). The CLI renders it as " [a, b]"
+	// after the icon and the ⚠, before every bracketed mark (Decision 2 / AC8). The names
+	// come from the worst-of-frameworks calculation, never from SelectedFramework. json:"-"
+	// so map --json gains no key (AC10).
+	FrameworkTag []string `json:"-"`
 }
 
 // MarshalJSON emits the ENH-146 per-TC map entry contract.

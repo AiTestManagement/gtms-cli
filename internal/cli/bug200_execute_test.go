@@ -71,7 +71,7 @@ func bug200Bulk(t *testing.T, root, folder, framework string, cfg *config.Config
 	cmd.SetContext(context.Background())
 	var err error
 	out := bug200Capture(t, func() {
-		err = runBulkExecute(cmd, root, folder, "", "", "", framework, force, failFast, false, allowStale)
+		err = runBulkExecute(cmd, root, folder, "", "", "", framework, force, failFast, false, allowStale, "", false, false, "", false)
 	})
 	return out, err
 }
@@ -86,7 +86,7 @@ func bug200BulkAdapter(t *testing.T, root, folder, adapterFlag, framework string
 	cmd.SetContext(context.Background())
 	var err error
 	out := bug200Capture(t, func() {
-		err = runBulkExecute(cmd, root, folder, adapterFlag, "", "", framework, true, failFast, false, false)
+		err = runBulkExecute(cmd, root, folder, adapterFlag, "", "", framework, true, failFast, false, false, "", false, false, "", false)
 	})
 	return out, err
 }

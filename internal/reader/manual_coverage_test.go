@@ -108,9 +108,12 @@ func TestPipelineStatus_ManualCoverage_Recorded(t *testing.T) {
 	entries, err := PipelineStatus(root, nil, "", false)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
-	assert.Equal(t, "recorded", entries[0].ManualCoverage)
+	// ENH-253 (Decision 1/4): a result typed into the file with no matching execution
+	// record is "filled", not the old ENH-134 "recorded". The frameworks[] outcome
+	// below is unchanged.
+	assert.Equal(t, "filled", entries[0].ManualCoverage)
 
-	// BUG-206: the JSON-visible frameworks[] carries the recorded manual outcome.
+	// BUG-206: the JSON-visible frameworks[] carries the manual outcome.
 	recRows := frameworksWithName(entries[0].Frameworks, "manual")
 	require.Len(t, recRows, 1)
 	assert.False(t, recRows[0].Wired)
@@ -186,7 +189,10 @@ func TestPipelineFolderSummary_ManualCounts(t *testing.T) {
 	s := summaries[0]
 	assert.Equal(t, 3, s.Created)
 	assert.Equal(t, 1, s.ManualPrepared)
-	assert.Equal(t, 1, s.ManualRecorded)
+	// ENH-253 (Decision 4): a typed-in pass with no execution record counts as
+	// manual_filled, not manual_recorded.
+	assert.Equal(t, 0, s.ManualRecorded)
+	assert.Equal(t, 1, s.ManualFilled)
 	// Existing counts: only non-manual records count as "automated"
 	assert.Equal(t, 1, s.Automated)
 }
@@ -201,7 +207,7 @@ func TestGaps_NoAutomation_ManualCoverage(t *testing.T) {
 	createTestCase(t, root, "tc-gp000001", "Manual prepared gap")
 	writeAutomationRecord(t, root, "tc-gp000001", "manual", "", "accepted")
 
-	// TC with manual record with result → NoAutomation with ManualCoverage="recorded"
+	// TC with manual record with result, no execution record → ManualCoverage="filled" (ENH-253)
 	createTestCase(t, root, "tc-gp000002", "Manual recorded gap")
 	writeAutomationRecord(t, root, "tc-gp000002", "manual", "pass", "accepted")
 
@@ -225,7 +231,7 @@ func TestGaps_NoAutomation_ManualCoverage(t *testing.T) {
 	}
 
 	assert.Equal(t, "prepared", noAutoMap["tc-gp000001"].ManualCoverage)
-	assert.Equal(t, "recorded", noAutoMap["tc-gp000002"].ManualCoverage)
+	assert.Equal(t, "filled", noAutoMap["tc-gp000002"].ManualCoverage) // ENH-253: typed in, no execution record
 	assert.Equal(t, "", noAutoMap["tc-gp000003"].ManualCoverage)
 
 	// tc-gp000004 (bats) should NOT be in NoAutomation
@@ -255,7 +261,10 @@ func TestGapsFolderSummary_ManualCounts(t *testing.T) {
 	s := summaries[0]
 	assert.Equal(t, 3, s.Created)
 	assert.Equal(t, 1, s.ManualPrepared)
-	assert.Equal(t, 1, s.ManualRecorded)
+	// ENH-253 (Decision 4 / AC17): a typed-in pass with no execution record is
+	// manual_filled in the gaps summary too, so gaps and status agree.
+	assert.Equal(t, 0, s.ManualRecorded)
+	assert.Equal(t, 1, s.ManualFilled)
 	// All 3 should be NotAutomated (manual is on-ramp, no-record is no-automation)
 	assert.Equal(t, 3, s.NotAutomated)
 }
@@ -282,7 +291,7 @@ func TestMap_ManualCoverage(t *testing.T) {
 	}
 
 	assert.Equal(t, "prepared", entryMap["tc-mp000001"].ManualCoverage)
-	assert.Equal(t, "recorded", entryMap["tc-mp000002"].ManualCoverage)
+	assert.Equal(t, "filled", entryMap["tc-mp000002"].ManualCoverage) // ENH-253: typed in, no execution record
 }
 
 // --- Helper functions ---

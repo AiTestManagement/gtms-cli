@@ -10,11 +10,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aitestmanagement/gtms-cli/internal/yamldecode"
 	"gopkg.in/yaml.v3"
 )
 
 // frameworkRegex validates framework values: lowercase alphanumeric + hyphens.
 var frameworkRegex = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// ReservedFrameworkAgent is the framework name a project may not use: `agent` is a
+// filter word in the read views (gtms status/map --framework agent selects the results
+// an agent recorded), not a stored framework. A framework gets its name from an adapter's
+// `framework:` line, or, when that line is absent, from the adapter's own name -- both
+// forms are refused at config-load so every command that loads gtms.config reports it, and
+// a result is never read as an agent's result on account of the stored name alone.
+const ReservedFrameworkAgent = "agent"
+
+// IsReservedFrameworkName reports whether name is a framework name GTMS reserves for a
+// filter word and refuses as a stored framework (currently only `agent`).
+func IsReservedFrameworkName(name string) bool {
+	return name == ReservedFrameworkAgent
+}
+
+// reservedFrameworkMessage is the single message used both at config-load (Decision 6) and
+// by the write/other commands that refuse the word (Decision 10 uses its own shorter form).
+// It names gtms.config, the word, what the word is for, and the guide passage on renaming.
+func reservedFrameworkMessage() string {
+	return "gtms.config: 'agent' cannot be used as a framework name -- it is reserved to select " +
+		"the results an agent recorded (gtms status --framework agent). Rename this framework; " +
+		"see \"Renaming a framework called agent\" in the user guide."
+}
 
 // builtinActionAdapterNames is the closed set of built-in adapter names for
 // action commands (ENH-150). Used by config validation to allow defaults.X
@@ -74,6 +98,14 @@ type Config struct {
 	// on-script-change value: both resolve to the relaxed default. See
 	// OnScriptChange.
 	Execute *ExecuteConfig `yaml:"execute,omitempty"`
+
+	// Import holds the ENH-241 `gtms import` configuration (the id-property
+	// mapping). It is captured as a raw yaml.Node, not a typed struct, so ANY
+	// YAML shape under `import:` still parses and `config.Load` never fails for
+	// other commands on a wrong-shaped block (AC29). Only `gtms import` inspects
+	// it, via ResolveImportIDProperty, which names the bad setting and fails the
+	// import (AC13a). An absent block is a zero Node (Kind 0).
+	Import yaml.Node `yaml:"import,omitempty"`
 
 	// Warnings holds non-fatal load-time notices surfaced by validate().
 	// Not serialized; the CLI prints them to stderr after Load returns.
@@ -180,6 +212,147 @@ func (c *Config) OnScriptChange() string {
 	return c.Execute.OnScriptChange
 }
 
+// ResolveImportIDProperty returns the JUnit property name that `gtms import`
+// should read the test case ID from for the given framework (ENH-241 Decision 5).
+//
+// Presence semantics, mirroring the other scoped blocks:
+//
+//   - no `import` block, or an `import` block with no `id-property` mapping, or no
+//     entry for this framework -> ("", false, nil): the import looks in every
+//     property, then the test's name.
+//   - a valid entry -> (property, true, nil): the import looks in that property first.
+//
+// A wrong-shaped block is a hard error naming the setting (AC13a), so a typing
+// mistake cannot quietly fall back to another place to look. The error is raised
+// only here -- nothing else reads the block -- so a bad `import` block never
+// breaks another command (AC29). Wrong shapes: `import` is present but not a
+// mapping; `id-property` is present but not a mapping; a value under it is not a
+// scalar string; or a property name (the value) is empty.
+func (c *Config) ResolveImportIDProperty(framework string) (property string, ok bool, err error) {
+	if c == nil || c.Import.Kind == 0 {
+		return "", false, nil
+	}
+	node := &c.Import
+	// A document node (the top-level block may decode as one) wraps its content.
+	if node.Kind == yaml.DocumentNode && len(node.Content) == 1 {
+		node = node.Content[0]
+	}
+	// An explicitly empty/null `import:` block is treated as absent.
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		return "", false, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return "", false, fmt.Errorf("gtms.config: the 'import' setting must be a mapping with an 'id-property' entry")
+	}
+
+	idProp := findMapValue(node, "id-property")
+	if idProp == nil {
+		return "", false, nil
+	}
+	if idProp.Kind != yaml.MappingNode {
+		return "", false, fmt.Errorf("gtms.config: 'import.id-property' must be a mapping of framework name to property name")
+	}
+
+	// id-property is a mapping: keys are framework names, values are property
+	// names. Validate every value's shape so a typo anywhere is caught, then
+	// return the entry for this framework if present.
+	for i := 0; i+1 < len(idProp.Content); i += 2 {
+		keyNode := idProp.Content[i]
+		valNode := idProp.Content[i+1]
+		if valNode.Kind != yaml.ScalarNode || (valNode.Tag != "" && valNode.Tag != "!!str") {
+			return "", false, fmt.Errorf("gtms.config: 'import.id-property.%s' must be a property name (a string), not a list, mapping or other value", keyNode.Value)
+		}
+		if strings.TrimSpace(valNode.Value) == "" {
+			return "", false, fmt.Errorf("gtms.config: 'import.id-property.%s' is an empty property name; give the name of the JUnit property that carries the test case ID, or remove the entry", keyNode.Value)
+		}
+	}
+
+	for i := 0; i+1 < len(idProp.Content); i += 2 {
+		if idProp.Content[i].Value == framework {
+			return idProp.Content[i+1].Value, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ResolveImportTimezone reads the `import.timezone` setting for `gtms import`
+// (BUG-248 Decision 4). It names the IANA zone that a suite timestamp with no time
+// zone is read in.
+//
+// It validates only the setting's YAML shape and type here; whether the name is a
+// real zone is settled by the importer, which loads it from the zone data built into
+// the binary and names the value if the load fails (Decision 9). So this returns the
+// candidate name for a plain string value and leaves "is it a known zone" to the
+// caller.
+//
+// Presence and shape semantics, mirroring ResolveImportIDProperty:
+//
+//   - no `import` block, an `import` block that is empty/null, or no `timezone` entry
+//     -> ("", false, nil): the setting is absent. An absent setting is not an error by
+//     itself (Decision 5); it becomes one only when a result would need it (Decision 2).
+//   - a plain string value (including one that later proves not to be a zone) ->
+//     (value, true, nil).
+//   - a list, a mapping, a null value, an empty string, or a non-string scalar
+//     (true, 123) -> a hard error naming `import.timezone` (Decision 4). The value is
+//     named for a non-string scalar; a list, mapping, null or empty value has no
+//     value worth quoting.
+//
+// Only `gtms import` calls this, so a bad `import.timezone` never breaks another
+// command (Decision 5 / AC14).
+func (c *Config) ResolveImportTimezone() (name string, present bool, err error) {
+	if c == nil || c.Import.Kind == 0 {
+		return "", false, nil
+	}
+	node := &c.Import
+	if node.Kind == yaml.DocumentNode && len(node.Content) == 1 {
+		node = node.Content[0]
+	}
+	if node.Kind == yaml.ScalarNode && node.Tag == "!!null" {
+		return "", false, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		// A wrong-shaped import block is reported by ResolveImportIDProperty, which
+		// gtms import calls first; treat the timezone as absent here.
+		return "", false, nil
+	}
+
+	tz := findMapValue(node, "timezone")
+	if tz == nil {
+		return "", false, nil
+	}
+
+	switch tz.Kind {
+	case yaml.SequenceNode:
+		return "", false, fmt.Errorf("gtms.config: 'import.timezone' must be a single IANA time zone name (such as Europe/London) or UTC, not a list")
+	case yaml.MappingNode:
+		return "", false, fmt.Errorf("gtms.config: 'import.timezone' must be a single IANA time zone name (such as Europe/London) or UTC, not a mapping")
+	case yaml.ScalarNode:
+		switch {
+		case tz.Tag == "!!null":
+			return "", false, fmt.Errorf("gtms.config: 'import.timezone' is empty; give an IANA time zone name such as Europe/London, or UTC, or remove the setting")
+		case strings.TrimSpace(tz.Value) == "":
+			return "", false, fmt.Errorf("gtms.config: 'import.timezone' is empty; give an IANA time zone name such as Europe/London, or UTC, or remove the setting")
+		case tz.Tag != "" && tz.Tag != "!!str":
+			// A non-string scalar: !!bool (true), !!int (123), !!float, etc.
+			return "", false, fmt.Errorf("gtms.config: 'import.timezone' value %q must be an IANA time zone name (a string) such as Europe/London, or UTC", tz.Value)
+		default:
+			return tz.Value, true, nil
+		}
+	default:
+		return "", false, fmt.Errorf("gtms.config: 'import.timezone' must be a single IANA time zone name such as Europe/London, or UTC")
+	}
+}
+
+// findMapValue returns the value node for key in a mapping node, or nil.
+func findMapValue(mapping *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			return mapping.Content[i+1]
+		}
+	}
+	return nil
+}
+
 // ProjectConfig holds project-level metadata.
 type ProjectConfig struct {
 	Name string `yaml:"name"`
@@ -278,7 +451,7 @@ func (ac *AdapterConfig) UnmarshalYAML(node *yaml.Node) error {
 	// recursion into this method.
 	type plainAdapterConfig AdapterConfig
 	var plain plainAdapterConfig
-	if err := node.Decode(&plain); err != nil {
+	if err := yamldecode.DecodeNode(node, &plain); err != nil {
 		return err
 	}
 	*ac = AdapterConfig(plain)
@@ -464,7 +637,14 @@ func LoadFromFile(path string) (*Config, error) {
 		}
 		return nil, fmt.Errorf("Failed to read gtms.config: %w", err)
 	}
+	return LoadFromBytes(data)
+}
 
+// LoadFromBytes parses and validates config bytes that have already been read.
+// ENH-238: the init merge path validates a proposed merged config text in memory
+// (OD2/OD9) before deciding whether to write it, so it needs the same parse +
+// validate pipeline as LoadFromFile without a file read.
+func LoadFromBytes(data []byte) (*Config, error) {
 	// BUG-087: reject retired config keys before unmarshalling so
 	// yaml.v3 cannot silently ignore them as unknown fields.
 	if err := rejectRetiredKeys(data); err != nil {
@@ -472,7 +652,7 @@ func LoadFromFile(path string) (*Config, error) {
 	}
 
 	cfg := Config{Guidance: true} // guidance ON by default; explicit `guidance: false` overrides
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := yamldecode.Unmarshal(data, &cfg); err != nil {
 		// ENH-078: AdapterConfig.UnmarshalYAML returns clear "invalid
 		// fail-exit-codes ..." messages; surface them with our gtms.config
 		// prefix so users see the file the error came from.
@@ -503,7 +683,7 @@ var retiredKeys = map[string]string{
 // fields when the struct tag no longer exists.
 func rejectRetiredKeys(data []byte) error {
 	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	if err := yamldecode.Unmarshal(data, &doc); err != nil {
 		return nil // let the main unmarshal surface the parse error
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
@@ -546,6 +726,19 @@ func validate(cfg *Config) error {
 			if ac.SpecDir != "" && ac.OutputDir == "" {
 				ac.OutputDir = ac.SpecDir
 			}
+		}
+	}
+
+	// ENH-170 Decision 17 (AC7c): the adapter name "import-junit" is reserved for
+	// gtms import. A project may not give one of its own execute adapters that name,
+	// or a test that was run would be labelled as imported. Refused at config-load so
+	// every command refuses (including `gtms execute --adapter import-junit`), before
+	// any task, handoff or record is written.
+	if execAdapters, ok := cfg.Adapters["execute"]; ok {
+		if _, taken := execAdapters["import-junit"]; taken {
+			return fmt.Errorf(
+				"gtms.config: the execute adapter name 'import-junit' is reserved for gtms import. Rename this adapter.",
+			)
 		}
 	}
 
@@ -707,6 +900,18 @@ func validateAdapter(command, name string, ac *AdapterConfig) error {
 			"gtms.config: adapter '%s' has invalid framework '%s'. Framework must contain only lowercase letters, digits, and hyphens.",
 			name, ac.Framework,
 		)
+	}
+
+	// ENH-275 Decision 6: the framework name 'agent' is reserved. Refuse both the ways an
+	// adapter can carry that name, before any command runs, so every command that loads
+	// gtms.config reports it. Form (a): an explicit `framework: agent`. Form (b): an adapter
+	// NAMED 'agent' with no `framework:` line, which takes its own name as its framework at
+	// runtime (adapter.ResolveFramework). An adapter named 'agent' that DOES set a framework
+	// (e.g. framework: shell) keeps that framework and is allowed -- the name is then only an
+	// adapter name, not a framework.
+	if IsReservedFrameworkName(ac.Framework) ||
+		(IsReservedFrameworkName(name) && ac.Framework == "") {
+		return fmt.Errorf("%s", reservedFrameworkMessage())
 	}
 
 	// fail-exit-codes (ENH-078): every entry must be >= 1.

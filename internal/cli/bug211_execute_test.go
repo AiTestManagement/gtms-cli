@@ -73,7 +73,7 @@ func runBulkIdentity(t *testing.T, root, folder, framework string, failFast, all
 	cmd.SetContext(context.Background())
 	var err error
 	out := captureStderr(t, func() {
-		err = runBulkExecute(cmd, root, folder, "", "", "", framework, false, failFast, false, allowStale)
+		err = runBulkExecute(cmd, root, folder, "", "", "", framework, false, failFast, false, allowStale, "", false, false, "", false)
 	})
 	return out, err
 }

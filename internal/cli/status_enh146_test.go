@@ -39,7 +39,7 @@ func TestENH146_Overview_NormalWiredHasPinnedShape(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
@@ -77,7 +77,7 @@ func TestENH146_Overview_NotRunHere(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-eee0002", Framework: "bats"})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
@@ -107,7 +107,7 @@ func TestENH146_Overview_StatusErrorRendersExecutionError(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -160,7 +160,7 @@ framework: bats
 		[]byte(inProgressYAML), 0o644))
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -188,7 +188,7 @@ func TestENH146_Overview_MultiFrameworkPicker(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -217,7 +217,7 @@ func TestENH146_Overview_StaleTestcaseHash(t *testing.T) {
 		"---\ngtms_schema: \"test-case/v2\"\ntype: Test Case Spec\ntest_type: Functional\ntest_case_id: tc-eee0006\ntitle: mutated\n---\n")
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -241,7 +241,7 @@ func TestENH146_Overview_StaleArtefactHash(t *testing.T) {
 	require.NoError(t, os.WriteFile(artefact, []byte("# mutated\n"), 0o644))
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -266,7 +266,7 @@ func TestENH146_Overview_MissingArtefact(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -278,6 +278,20 @@ func TestENH146_Overview_MissingArtefact(t *testing.T) {
 		"missing artefact must not claim artefact-hash drift")
 	assert.NotEqual(t, "both", fe.WiringDrift,
 		"missing artefact must not claim 'both' drift")
+
+	// BUG-245: the table shows the bare "[missing file]" mark (one linked framework),
+	// and the card ends the Automation: line with " (file missing)".
+	var tbl bytes.Buffer
+	require.NoError(t, runStatusOverview(&tbl, root, nil, false, "", false, false, "", nil, false))
+	assert.Contains(t, tbl.String(), "[missing file]",
+		"the status table marks the row whose linked file is missing")
+	assert.NotContains(t, tbl.String(), "[missing file:",
+		"one linked framework -> bare mark, no framework names")
+
+	var card bytes.Buffer
+	require.NoError(t, runStatusDetail(&card, statusTestSnap(t, root), root, "tc-eee0008", false, "", false, false, "", nil))
+	assert.Contains(t, card.String(), "test/acceptance/tc-eee0008-gone.bats (file missing)",
+		"the card's Automation: line says the shown framework's file is missing")
 }
 
 // TestENH146_Overview_ManualOnlyTC verifies that manual-only TCs render
@@ -294,7 +308,7 @@ func TestENH146_Overview_ManualOnlyTC(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-eee0009", Framework: "manual", Result: "pass"})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -349,7 +363,7 @@ completed: "2026-05-19T10:01:00Z"
 		[]byte(orphan), 0o644))
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	var entries []reader.PipelineEntry
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entries))
 	require.Len(t, entries, 1)
@@ -523,7 +537,7 @@ func TestENH146_Overview_SelectedFrameworkIsNullForManualOnly(t *testing.T) {
 	seedLegacyRecord(t, root, legacyRecord{TC: "tc-eee0015", Framework: "manual", Result: "pass"})
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 
 	arr := decodeJSONArray(t, buf.Bytes())
 	require.Len(t, arr, 1)
@@ -554,7 +568,7 @@ completed: "2026-05-19T10:01:00Z"
 		[]byte(orphan), 0o644))
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	arr := decodeJSONArray(t, buf.Bytes())
 	require.Len(t, arr, 1)
 	assertSelectedFrameworkNull(t, arr[0])
@@ -569,7 +583,7 @@ func TestENH146_Overview_SelectedFrameworkIsNullForBareTC(t *testing.T) {
 		"---\ngtms_schema: \"test-case/v2\"\ntype: Test Case Spec\ntest_type: Functional\ntest_case_id: tc-eee0017\ntitle: bare draft\n---\n")
 
 	var buf bytes.Buffer
-	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil))
+	require.NoError(t, runStatusOverview(&buf, root, nil, true, "", false, false, "", nil, false))
 	arr := decodeJSONArray(t, buf.Bytes())
 	require.Len(t, arr, 1)
 	assertSelectedFrameworkNull(t, arr[0])

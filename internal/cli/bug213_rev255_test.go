@@ -13,7 +13,7 @@ import (
 func TestBUG213_REV255_CreatedSummaryDistinguishesRefusedLeafAndDirectory(t *testing.T) {
 	t.Run("refused leaf keeps created directory summary", func(t *testing.T) {
 		out := captureBUG213Stdout(t, func() {
-			formatInitOutput(t.TempDir(), "Leaf", "org/leaf", "manual", &scaffold.Result{
+			formatInitOutput(t.TempDir(), "Leaf", "org/leaf", "manual", "", "", &scaffold.Result{
 				Parent:       "gtms",
 				FilesRefused: []string{"gtms/tasks/.README.md"},
 			}, false)
@@ -27,7 +27,7 @@ func TestBUG213_REV255_CreatedSummaryDistinguishesRefusedLeafAndDirectory(t *tes
 
 	t.Run("refused directory hides its summary", func(t *testing.T) {
 		out := captureBUG213Stdout(t, func() {
-			formatInitOutput(t.TempDir(), "Directory", "org/directory", "manual", &scaffold.Result{
+			formatInitOutput(t.TempDir(), "Directory", "org/directory", "manual", "", "", &scaffold.Result{
 				Parent:       "gtms",
 				DirsRefused:  []string{"gtms/tasks"},
 				FilesRefused: []string{"gtms/tasks", "gtms/tasks/.gitkeep"},
@@ -40,7 +40,7 @@ func TestBUG213_REV255_CreatedSummaryDistinguishesRefusedLeafAndDirectory(t *tes
 
 	t.Run("refused nested skill directory hides catalog summary", func(t *testing.T) {
 		out := captureBUG213Stdout(t, func() {
-			formatInitOutput(t.TempDir(), "Skills", "org/skills", "manual", &scaffold.Result{
+			formatInitOutput(t.TempDir(), "Skills", "org/skills", "manual", "", "", &scaffold.Result{
 				Parent:      "gtms",
 				DirsRefused: []string{"gtms/skills/gtms-tests-prime"},
 			}, false)
@@ -84,7 +84,7 @@ func captureBUG213Stdout(t *testing.T, fn func()) string {
 
 func TestBUG213_REV255_RefusedAgentSnippetHasNoPastePrompt(t *testing.T) {
 	stderr := captureStderr(t, func() {
-		formatInitOutput(t.TempDir(), "Snippet", "org/snippet", "manual", &scaffold.Result{
+		formatInitOutput(t.TempDir(), "Snippet", "org/snippet", "manual", "", "", &scaffold.Result{
 			Parent:       "gtms",
 			FilesRefused: []string{"gtms/AGENTS-SNIPPET.md"},
 		}, false)

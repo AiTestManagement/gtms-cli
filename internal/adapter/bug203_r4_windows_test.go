@@ -74,7 +74,7 @@ func TestBUG203_R4_WindowsShortPathRoot_ProducerRecognition(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			hint := staleScaffoldProducerHint(resolved, &AdapterContext{TemplateFile: pair[1]}, pair[0], staleViolation())
 			assert.Contains(t, hint, "produced by "+staleTemplateRel+".")
-			assert.Contains(t, hint, "gtms init --force --preset")
+			assert.Contains(t, hint, "gtms init --force to refresh")
 		})
 	}
 }

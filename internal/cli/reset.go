@@ -25,6 +25,11 @@ For each matched test case this removes all handoff history under
 .gtms/results/ (create, automate, execute, prime) and its finished execute
 task files. Wiring records and test case specs are untouched.
 
+Reset does NOT remove the committed execution records under gtms/execution/, so
+'gtms status --run <name>' still shows a run after a reset. (A run name reused
+after a reset therefore still carries the old result of any test case you do not
+run again.)
+
   gtms reset                    -- clear root-level test case results
   gtms reset bug-022            -- clear results in gtms/test/cases/bug-022/
   gtms reset bug-022 -r         -- clear results in bug-022/ and subdirectories

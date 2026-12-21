@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/aitestmanagement/gtms-cli/internal/adapter"
 	"github.com/aitestmanagement/gtms-cli/internal/config"
@@ -160,12 +161,53 @@ func checkAsyncStatus(ctx context.Context, projectRoot string, cfg *config.Confi
 	// ENH-130: validate script-written contracts at the async read boundary.
 	if validateErr := result.Validate(rc); validateErr != nil {
 		tf.Error = fmt.Sprintf("adapter wrote invalid contract: %v", validateErr)
-		// BUG-209 section 9: through the shared rule.
-		if updateErr := adapter.PersistTerminal(resultPath, map[string]interface{}{
+		// BUG-233 (AC2a / AC8): an invalid replaced async contract is rewritten as
+		// status: error here. Restore GTMS's five owned identity fields, the test case id
+		// in target and the task's framework, so the error handoff is seen by the readers
+		// (not an earlier result) and gtms delete attributes it. No execution record is
+		// written on this async error path today, and that does not change.
+		errUpdate := map[string]interface{}{
 			"status":  "error",
 			"result":  "",
 			"summary": tf.Error,
-		}, nil); updateErr != nil {
+			"command": command,
+			"task":    tf.ID,
+			"adapter": tf.Adapter,
+			"mode":    adapterCfg.Mode,
+		}
+		// ENH-254 Decision 3 (REV-316 CODEX-001): a result GTMS itself records as an
+		// error has no supplied time -- both of its times are its recorded time. Own
+		// completed with the one reconciliation instant and delete any adapter-written
+		// executed_at, so an invalid async contract cannot keep a far-future completed or
+		// an old executed_at and dominate latest-result selection.
+		if command == "execute" {
+			errUpdate["completed"] = time.Now().UTC().Format(time.RFC3339)
+			errUpdate["executed_at"] = result.DeleteField
+			// ENH-274 Decision 5 / AC3a: executed_by is GTMS-owned on an execute. This async
+			// invalid-contract path returns before RestoreAsyncTier2Identity, so without this a
+			// status-script-written executed_by would survive on the handoff. The core helper
+			// puts the launch name back (or removes an adapter-written one when no name was
+			// worked out); the logic lives in internal/adapter, not here (CLAUDE.md rule 1).
+			adapter.ReconcileExecutedBy(resultPath, rc, tf.ExecutedBy, errUpdate)
+		}
+		// ENH-249 Decision 7 (CLAUDE-002 / CODEX-001): environment is GTMS-owned on execute and
+		// prime. This async invalid-contract path returns before RestoreAsyncTier2Identity, so
+		// own the key here too -- the launch value (tf.Environment) replaces a status-script
+		// value, or is removed when GTMS has none. Logic lives in internal/adapter (CLAUDE rule 1).
+		if command == "execute" || command == "prime" {
+			adapter.ReconcileEnvironment(resultPath, rc, tf.Environment, errUpdate)
+		}
+		if tf.Created != "" {
+			errUpdate["created"] = tf.Created
+		}
+		if tf.Target != "" {
+			errUpdate["target"] = tf.Target
+		}
+		if tf.Framework != "" {
+			errUpdate["framework"] = tf.Framework
+		}
+		// BUG-209 section 9: through the shared rule.
+		if updateErr := adapter.PersistTerminal(resultPath, errUpdate, nil); updateErr != nil {
 			return adapter.RouteTerminalFailure(projectRoot, tf, updateErr)
 		}
 		if moveErr := task.Move(projectRoot, tf, "error"); moveErr != nil {
@@ -217,6 +259,41 @@ func checkAsyncStatus(ctx context.Context, projectRoot string, cfg *config.Confi
 		}
 	}
 
+	// BUG-233 (Decision 2 / AC8 / AC9a): before finalising any async Tier 2 completion,
+	// put GTMS's owned identity fields back on the handoff. A status script that replaced
+	// the contract with only status/result/summary dropped command/task/adapter/mode/created
+	// (and target/framework); without them the readers ignore the run and the execution
+	// record names no adapter. This is the async counterpart of the synchronous Tier 2
+	// restore and applies to every command the path serves (create/automate/execute), so it
+	// runs before the execute-only run-convergence below. Persisted before the task moves or
+	// any record is written; a persistence failure fails closed to error/.
+	if rc.Status == "complete" || rc.Status == "error" {
+		if ierr := adapter.RestoreAsyncTier2Identity(resultPath, rc, tf, command, tf.Adapter, adapterCfg.Mode); ierr != nil {
+			return adapter.RouteTerminalFailure(projectRoot, tf, fmt.Errorf("restoring GTMS identity on handoff for %s: %w", tf.ID, ierr))
+		}
+	}
+
+	// ENH-240 CODEX-002 (#2): before finalising an async execute, GTMS converges the
+	// handoff run from the task -- it owns the key, so an async adapter that rewrote the
+	// handoff with a run of its own cannot change the recorded run. Persisted to the
+	// handoff here, before the task moves or any execution record is written.
+	if command == "execute" && (rc.Status == "complete" || rc.Status == "error") {
+		if ferr := adapter.FinalizeAsyncExecuteRun(resultPath, rc, tf); ferr != nil {
+			// BUG-209 section 9: a persistence failure routes the task to error/ and is
+			// returned combined with any move failure, as the cap block above does.
+			return adapter.RouteTerminalFailure(projectRoot, tf, fmt.Errorf("converging run label on handoff for %s: %w", tf.ID, ferr))
+		}
+		// ENH-254: GTMS owns `completed` on the async execute handoff (= the instant GTMS
+		// completes the task) and resolves `executed_at` (status-script value wins, else the
+		// --executed-at flag carried on the task). Runs BEFORE the status dispatch below so a
+		// bad status-script executed_at flips rc.Status to error and is routed by the existing
+		// error branch (no execution record; the poll still exits 0).
+		now := time.Now().UTC().Format(time.RFC3339)
+		if ferr := adapter.FinalizeAsyncExecuteTimes(resultPath, rc, tf, now); ferr != nil {
+			return adapter.RouteTerminalFailure(projectRoot, tf, fmt.Errorf("recording result times on handoff for %s: %w", tf.ID, ferr))
+		}
+	}
+
 	// If complete or error, process the result.
 	// ENH-130: task movement decoupled from test outcome.
 	if rc.Status == "complete" {
@@ -253,7 +330,14 @@ func checkAsyncStatus(ctx context.Context, projectRoot string, cfg *config.Confi
 				fmt.Fprintf(os.Stderr, "Execute adapter for wiring: %s\n", wiringAdapter)
 			}
 		case "execute":
-			if pErr := adapter.WriteExecuteResultsFile(projectRoot, tf, rc); pErr != nil {
+			// ENH-265: the async completion path never carries a manual evidence copy
+			// -- manual execute is always synchronous (BUG-210 refuses an async manual
+			// adapter), so no copy is written here.
+			pWarns, pErr := adapter.WriteExecuteResultsFile(projectRoot, tf, rc, nil)
+			for _, w := range pWarns {
+				output.Warnf(w)
+			}
+			if pErr != nil {
 				output.Warnf(fmt.Sprintf("Pipeline record could not be written for %s: %v", tf.ID, pErr))
 			}
 		}

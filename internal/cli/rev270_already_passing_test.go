@@ -116,15 +116,18 @@ func TestREV270_StampsCompareAsInstants(t *testing.T) {
 			passMtime: newer, errMtime: base,
 			want: false, why: "half a second later is later, whatever the text sorts as",
 		},
+		// ENH-254 Decision 4: equal instants fall to outcome (non-pass over pass) then
+		// task ID, never to file mtime. So on equal instants the error wins whichever
+		// file is newer on disk.
 		"same instant, different offsets, rejection has newer mtime": {
 			passStamp: "2026-11-06T11:00:00+01:00", errStamp: "2026-11-06T10:00:00Z",
 			passMtime: base, errMtime: newer,
-			want: false, why: "equal instants fall to the mtime tie break",
+			want: false, why: "equal instants: a non-pass outranks a pass (not mtime)",
 		},
 		"same instant, different offsets, pass has newer mtime": {
 			passStamp: "2026-11-06T10:00:00Z", errStamp: "2026-11-06T11:00:00+01:00",
 			passMtime: newer, errMtime: base,
-			want: true, why: "equal instants fall to the mtime tie break",
+			want: false, why: "equal instants: a non-pass outranks a pass, regardless of mtime (ENH-254)",
 		},
 		"same instant, different offsets, same mtime": {
 			passStamp: "2026-11-06T11:00:00+01:00", errStamp: "2026-11-06T10:00:00Z",
@@ -169,11 +172,16 @@ func TestREV270_MalformedStampNeverEstablishesSkip(t *testing.T) {
 		writeHandoff(t, root, "task-1111-execute-"+tc, tc, bad, true, base)
 		assert.False(t, alreadyPassingOnDisk(root, tc, "bats"))
 	})
-	t.Run("a malformed pass beside a valid pass", func(t *testing.T) {
+	t.Run("a malformed pass beside a valid pass -> passing on the valid pass", func(t *testing.T) {
+		// ENH-254 Decision 4: an untrustworthy time never COUNTS as latest, but a PASS
+		// whose time cannot be read is simply ignored -- only a non-pass with an
+		// untrustworthy time stops the skip. So the valid pass establishes the skip, the
+		// same as the empty-stamp sibling in TestENH188_IsAlreadyPassing_* . The malformed
+		// pass still does not SUPPORT a skip on its own (see "a malformed pass alone").
 		root := t.TempDir()
 		writeHandoff(t, root, "task-1111-execute-"+tc, tc, good, true, base)
 		writeHandoff(t, root, "task-2222-execute-"+tc, tc, bad, true, base)
-		assert.False(t, alreadyPassingOnDisk(root, tc, "bats"))
+		assert.True(t, alreadyPassingOnDisk(root, tc, "bats"))
 	})
 	t.Run("a malformed rejection beside a valid pass", func(t *testing.T) {
 		root := t.TempDir()

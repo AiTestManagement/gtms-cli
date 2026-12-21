@@ -24,6 +24,11 @@ the default -- the evidence trail is the point.
 - **target**: a `tc-XXXXXXXX` ID or a test case folder slug.
 - **framework** (optional): required when a test case is wired for more than
   one framework.
+- **--env** (optional): an environment label (`staging`, `prod`, and so on)
+  recorded on the result and the committed execution record, and passed to the
+  adapter. On the prime path it must match the environment the test case was
+  primed with; a different value is refused. `gtms status <tc-id>` shows it. The
+  value is committed to a file, so it must not hold a secret.
 
 ## Steps
 
@@ -75,6 +80,13 @@ the default -- the evidence trail is the point.
    never as a pass. A changed script clears on the next `gtms execute` unless
    the project sets `execute.on-script-change: refuse`; a changed spec needs
    review and a per-test-case refresh.
+
+   If the folder also holds prime-path (manual) results, a row marked
+   `[not recorded]` or a `manual_result_state` of `filled` means a result was
+   typed into the file but never recorded by `gtms execute` -- it is not a result
+   on the dashboard. Note that a summary's `executed`, `passing` and `failing`
+   still count such a typed-in result, so they are not proof it was recorded; the
+   `manual_recorded` count is.
 
 ## Report
 

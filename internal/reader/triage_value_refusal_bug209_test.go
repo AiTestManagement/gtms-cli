@@ -46,7 +46,7 @@ func TestBUG209_TriageValueRefusesAndWritesNoRecord(t *testing.T) {
 	root := triageValueProject(t)
 	addStrayHardLink(t, root)
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", "", triageTestValues())
 	requireRefusedWith(t, err, "refused handoff .gtms/results/task-99999999.handoff.yaml: has more than one hard link")
 
 	_, statErr := os.Lstat(triageRecordPath(root, "tc-11111111", "bats"))
@@ -57,14 +57,14 @@ func TestBUG209_TriageValueRefusalLeavesExistingRecordUnchanged(t *testing.T) {
 	root := triageValueProject(t)
 
 	// Positive control: with a clean scan the same classification succeeds.
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "first", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "first", "", "bats", "", triageTestValues())
 	require.NoError(t, err)
 	path := triageRecordPath(root, "tc-11111111", "bats")
 	before, err := os.ReadFile(path)
 	require.NoError(t, err)
 
 	addStrayHardLink(t, root)
-	_, err = ClassifyTriage(root, "tc-11111111", "test-wrong", "second", "", "bats", triageTestValues())
+	_, err = ClassifyTriage(root, "tc-11111111", "test-wrong", "second", "", "bats", "", triageTestValues())
 	requireRefusedWith(t, err, "refused handoff .gtms/results/task-99999999.handoff.yaml: has more than one hard link")
 
 	after, err := os.ReadFile(path)
@@ -77,7 +77,7 @@ func TestBUG209_TriageValueRefusesOnScanFailure(t *testing.T) {
 	result.InjectScanReadFailureForTest(errors.New("injected list failure"))
 	t.Cleanup(func() { result.InjectScanReadFailureForTest(nil) })
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", "", triageTestValues())
 	requireRefusedWith(t, err, "refused results directory .gtms/results: could not be inspected: injected list failure")
 }
 
@@ -85,7 +85,7 @@ func TestBUG209_TriageValueMissingResultsDirIsNormal(t *testing.T) {
 	root := triageValueProject(t)
 	require.NoError(t, os.RemoveAll(filepath.Join(root, ".gtms", "results")))
 
-	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", triageTestValues())
+	_, err := ClassifyTriage(root, "tc-11111111", "environment", "", "", "bats", "", triageTestValues())
 	require.Error(t, err)
 	var refused *IncompleteReadError
 	assert.False(t, errors.As(err, &refused), "a missing results directory is not a refusal: %v", err)

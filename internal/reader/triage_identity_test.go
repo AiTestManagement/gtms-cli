@@ -20,7 +20,7 @@ func TestClassifyTriage_AmbiguousID_RefusesBeforeWrite(t *testing.T) {
 	writeSpec(t, root, "tc-a1b2c3d4", "gtms/test/cases/beta/tc-deadbeef-renamed.md")
 
 	values := map[string]string{"environment": "Environment"}
-	_, err := ClassifyTriage(root, "tc-a1b2c3d4", "environment", "", "", "bats", values)
+	_, err := ClassifyTriage(root, "tc-a1b2c3d4", "environment", "", "", "bats", "", values)
 	require.Error(t, err)
 	var oe *testcase.OwnershipError
 	require.ErrorAs(t, err, &oe)
@@ -38,7 +38,7 @@ func TestClassifyTriage_UnprovableID_RefusesBeforeWrite(t *testing.T) {
 	require.NoError(t, os.WriteFile(spec, []byte("---\ntitle: no id\n---\nbody\n"), 0o644))
 
 	values := map[string]string{"environment": "Environment"}
-	_, err := ClassifyTriage(root, "tc-b2c3d4e5", "environment", "", "", "bats", values)
+	_, err := ClassifyTriage(root, "tc-b2c3d4e5", "environment", "", "", "bats", "", values)
 	require.Error(t, err)
 	var oe *testcase.OwnershipError
 	require.ErrorAs(t, err, &oe)

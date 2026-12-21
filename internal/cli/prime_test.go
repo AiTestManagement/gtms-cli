@@ -25,7 +25,7 @@ func TestFormatPrimeOutput_ErrorStatus_PrintsTaskFailed(t *testing.T) {
 	}
 
 	stderr := captureStderr(t, func() {
-		formatPrimeOutput(res)
+		formatPrimeOutput(res, "")
 	})
 
 	assert.Contains(t, stderr, "Task failed:")

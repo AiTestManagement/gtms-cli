@@ -124,6 +124,7 @@ Prompt your AI coding agent to run the command `gtms.exe --help`. It reads the c
 | `gtms automate <tc-id>` | Generate automation for a test case |
 | `gtms execute <tc-id>` | Validate automated tests during development |
 | `gtms status [folder]` | Pipeline overview or detail for one test case |
+| `gtms show <tc-id>` | Print a test case spec |
 | `gtms gaps [folder]` | Coverage gap analysis |
 | `gtms triage <tc-id>` | Classify a result, resolve a classification, or read classifications back |
 

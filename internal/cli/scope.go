@@ -3,12 +3,20 @@ package cli
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/aitestmanagement/gtms-cli/internal/layout"
 	"github.com/aitestmanagement/gtms-cli/internal/reader"
 	"github.com/aitestmanagement/gtms-cli/internal/target"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
 )
+
+// folderRelFromScope returns the folder path a scope names, relative to the
+// test-cases directory and as the user would type it (e.g. "a" or "c/p"). Used by
+// the BUG-251 folder-view hints and the gaps/map one-liners.
+func folderRelFromScope(scope *reader.ScopeInfo) string {
+	return strings.TrimSuffix(strings.TrimPrefix(scope.RelPath, layout.Current().TestCases+"/"), "/")
+}
 
 // buildScopeFromArg constructs a ScopeInfo from an explicit folder argument.
 // When folder is empty, scopes to the gtms/test/cases/ root.

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/aitestmanagement/gtms-cli/internal/config"
 	"github.com/aitestmanagement/gtms-cli/internal/output"
+	"github.com/aitestmanagement/gtms-cli/internal/pathsafe"
 	"github.com/aitestmanagement/gtms-cli/internal/reader"
 	targetpkg "github.com/aitestmanagement/gtms-cli/internal/target"
 	"github.com/aitestmanagement/gtms-cli/internal/testcase"
@@ -41,7 +42,12 @@ the summary.
   gtms map tc-a1b2c3d4          -- full detail for one test case in its requirement group
   gtms map --json               -- machine-readable JSON output
   gtms map bug-022 -r           -- folder scope, including subdirectories
-  gtms map --framework bats     -- show one framework's pipeline state`,
+  gtms map --framework bats     -- select the framework shown per test case
+
+When a folder's test cases are in subfolders, the folder view names those subfolders in
+one line (how many test cases in which subfolders) instead of, or after, its map.
+--json is not changed: it covers only the test cases directly in the folder and keeps
+its shape; use -r to include the subfolders.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root := GetProjectRoot()
@@ -100,7 +106,7 @@ the summary.
 	cmd.Flags().BoolVar(&detail, "detail", false, "Show full titles in two-line format")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output as JSON")
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "Include test cases from subdirectories")
-	cmd.Flags().StringVar(&framework, "framework", "", "Select one framework per test case (non-matching test cases show as not-set)")
+	cmd.Flags().StringVar(&framework, "framework", "", "Select the framework shown per test case: 'agent' selects the results an agent recorded, 'manual' the results a person recorded or whose origin is not known, and a framework name that framework's own results. Non-matching test cases show as not-set; --json still lists every framework and names the selected one in selected_framework")
 
 	return cmd
 }
@@ -133,6 +139,20 @@ func runMap(w io.Writer, projectRoot string, scope *reader.ScopeInfo, detail boo
 		fmt.Fprintln(w)
 	}
 
+	// BUG-251: a folder view (a folder target, not -r, not --json) looks one level
+	// below the folder and prints one line naming the subfolders. The count never
+	// changes what map reports (Decision 4), so the look below uses no framework
+	// filter. --json returned earlier and is unchanged (Decision 2).
+	if scope != nil && !scope.Recursive {
+		// Count-only look below (CLAUDE-002): map reads no tasks for its one-line count,
+		// so its own read (MapWithDiagnostics) is the only task scan -- no second warning.
+		sv, sErr := reader.FolderSubfolderNames(projectRoot, scope)
+		if sErr != nil {
+			return failWithIdentityDiagnostics(diags, sErr)
+		}
+		return runMapFolderView(w, scope, report, detail, diags, sv)
+	}
+
 	// Empty project check (non-JSON modes only). ADR-024 5b (e) point 7: an
 	// all-affected result is not rendered as an empty state.
 	if len(report.Groups) == 0 && len(report.Unlinked) == 0 {
@@ -140,8 +160,7 @@ func runMap(w io.Writer, projectRoot string, scope *reader.ScopeInfo, detail boo
 			return finishWithIdentityDiagnostics(diags)
 		}
 		fmt.Fprintln(w, "No test cases found.")
-		fmt.Fprintln(w)
-		output.Dimln(w, "Next: gtms create <folder> --reference <doc>  \u2014 create your first test cases")
+		printReadViewHint("Next: gtms create <folder> --reference <doc>  -- create your first test cases")
 		return finishWithIdentityDiagnostics(diags)
 	}
 
@@ -156,6 +175,54 @@ func runMap(w io.Writer, projectRoot string, scope *reader.ScopeInfo, detail boo
 	// Default slug view
 	if err := writeMapDefault(w, report); err != nil {
 		return failWithIdentityDiagnostics(diags, err)
+	}
+	return finishWithIdentityDiagnostics(diags)
+}
+
+// runMapFolderView renders the BUG-251 map folder view on screen (Decisions 3, 4, 14,
+// 17). A folder of only subfolders prints one line naming them instead of the false
+// "No test cases found."; a folder with test cases of its own prints its map as today
+// and then one "Not shown:" line. A spec file below the folder that cannot be counted
+// makes the view warn and exit 1 via the recursive diagnostics; such a folder is never
+// called empty. The scope line has already been printed.
+func runMapFolderView(w io.Writer, scope *reader.ScopeInfo, report *reader.MapReport, detail bool, ownDiags reader.IdentityDiagnostics, sv reader.SubfolderView) error {
+	// Surface the union of the shallow read (ownDiags) and the recursive subtree read
+	// (sv.Diags), so the shallow diagnostics are consumed and each identity is named
+	// once (ADR-024 (e); Decision 14).
+	diags := reader.CombineDiagnostics(ownDiags, sv.Diags)
+	if len(report.Groups) == 0 && len(report.Unlinked) == 0 {
+		// No own test cases resolved. CLAUDE-001: if the folder's OWN spec files are
+		// damaged (ownDiags affected), the folder is NOT empty, so do not print the
+		// false "No test cases directly in this folder." -- name the subfolders and let
+		// the warnings stand (Decision 14).
+		if sv.HasSubfolders() {
+			if ownDiags.Affected() {
+				fmt.Fprintf(w, "%s.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
+			} else {
+				fmt.Fprintf(w, "No test cases directly in this folder. %s.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
+			}
+			printReadViewHint("Next: gtms map " + folderRelFromScope(scope) + " -r  -- include the subfolders")
+			return finishWithIdentityDiagnostics(diags)
+		}
+		if !sv.BelowDamaged && !diags.Affected() {
+			fmt.Fprintln(w, "No test cases found.")
+			printReadViewHint("Next: gtms create <folder> --reference <doc>  -- create your first test cases")
+		}
+		return finishWithIdentityDiagnostics(diags)
+	}
+
+	// The folder has test cases of its own: its map as today, then one Not-shown line.
+	if detail {
+		if err := writeMapDetailAll(w, report); err != nil {
+			return failWithIdentityDiagnostics(diags, err)
+		}
+	} else {
+		if err := writeMapDefault(w, report); err != nil {
+			return failWithIdentityDiagnostics(diags, err)
+		}
+	}
+	if sv.HasSubfolders() {
+		fmt.Fprintf(w, "Not shown: %s. Use -r to include them.\n", reader.FormatSubfolderCount(sv.TotalBelow, sv.Names))
 	}
 	return finishWithIdentityDiagnostics(diags)
 }
@@ -310,16 +377,12 @@ func writeSlugEntry(w io.Writer, entry reader.MapEntry, slugWidth int) {
 	if slug == "" {
 		slug = entry.TestCaseID
 	}
-	execIcon := formatExecuteIcon(entry)
-	// BUG-079: append drift text marker when manual result has drifted.
-	if entry.DriftDetected {
-		execIcon += " [drift]"
-	}
+	execIcon := appendMapExecuteMarks(formatExecuteIcon(entry), entry)
 	fmt.Fprintf(w, "  %s  %-*s  CREATE %s  AUTOMATE %s  EXECUTE %s\n",
 		entry.TestCaseID,
 		slugWidth, slug,
 		formatMapStageIcon(entry.CreateStatus),
-		formatMapStageIcon(entry.AutomateStatus),
+		formatMapAutomateStage(entry),
 		execIcon,
 	)
 }
@@ -434,15 +497,11 @@ func writeDetailEntry(w io.Writer, prefix string, entry reader.MapEntry) {
 	}
 	fmt.Fprintf(w, "%s%s  %s\n", prefix, entry.TestCaseID, title)
 	indent := strings.Repeat(" ", len(entry.TestCaseID)+4)
-	execIcon := formatExecuteIcon(entry)
-	// BUG-079: append drift text marker when manual result has drifted.
-	if entry.DriftDetected {
-		execIcon += " [drift]"
-	}
+	execIcon := appendMapExecuteMarks(formatExecuteIcon(entry), entry)
 	fmt.Fprintf(w, "%sCREATE %s  AUTOMATE %s  EXECUTE %s\n",
 		indent,
 		formatMapStageIcon(entry.CreateStatus),
-		formatMapStageIcon(entry.AutomateStatus),
+		formatMapAutomateStage(entry),
 		execIcon,
 	)
 }
@@ -473,6 +532,22 @@ func writeKey(w io.Writer) {
 		output.IconComplete, output.IconInProgress, output.IconPending, output.IconError, output.IconSkipped, output.IconWarning)
 }
 
+// formatMapAutomateStage returns the AUTOMATE-stage text for a map row. It reads
+// "agent" for an agent's prime-path result (Decision 3), worked out from the row's
+// run_kind, and is otherwise the stored stage icon/word. automate_status stays
+// "manual" in --json (AC13); only the screen wording is derived.
+func formatMapAutomateStage(entry reader.MapEntry) string {
+	// ENH-275: a row the --framework filter does not select shows a dash on screen, even
+	// though its last_result / automate_status stay set for map --json (Decision 11).
+	if entry.FilteredOut {
+		return formatMapStageIcon("none")
+	}
+	if entry.AutomateStatus == "manual" && entry.RunKind == reader.RunKindAgent {
+		return "agent"
+	}
+	return formatMapStageIcon(entry.AutomateStatus)
+}
+
 // formatMapStageIcon returns the icon for a pipeline stage status.
 // Extends formatStageStatus with "developed" → in-progress mapping.
 func formatMapStageIcon(status string) string {
@@ -497,6 +572,11 @@ func formatMapStageIcon(status string) string {
 // formatExecuteIcon returns the EXECUTE column icon, folding in the last result.
 // Appends ⚠ when the artefact has been modified since the last execution.
 func formatExecuteIcon(entry reader.MapEntry) string {
+	// ENH-275: a row the --framework filter does not select shows a dash on screen (its
+	// last_result / execute_status stay set for map --json, Decision 11).
+	if entry.FilteredOut {
+		return "—"
+	}
 	// CON-023 / ENH-146 - Phase 3D fix-pass: precedence is explicit at
 	// one place. Active task-derived ExecuteStatus values are checked
 	// FIRST so applyTaskStatus' final overlay can never be masked by a
@@ -543,6 +623,48 @@ func formatExecuteIcon(entry reader.MapEntry) string {
 		icon += " " + output.IconWarning
 	}
 	return icon
+}
+
+// appendMapExecuteMarks appends the trailing EXECUTE-cell marks to the already-formatted
+// icon in their fixed order (BUG-235 Decision 2 / AC8):
+//
+//	icon, ⚠, framework tag, [drift], [not recorded] / [recording not known], [missing file]
+//
+// The icon (with its ⚠ for a changed spec) arrives in execIcon from formatExecuteIcon;
+// this function adds the BUG-235 framework tag first, then the BUG-079 drift marker, the
+// ENH-253 prime-path not-recorded marker, and finally the BUG-245 missing-file mark, which
+// is always last. Shared by the slug and detail rows so the default, --detail and
+// map <tc-id> views show the same marks in the same order (AC7). A filtered-out row (an
+// explicit --framework filter did not select it) carries none of these -- the reader gates
+// every carrier, including FrameworkTag.
+func appendMapExecuteMarks(execIcon string, entry reader.MapEntry) string {
+	if entry.FilteredOut {
+		return execIcon
+	}
+	// BUG-235: name the frameworks the icon comes from, after the icon and the ⚠, before
+	// every bracketed mark. FrameworkTag is populated by the reader only when the tag shows.
+	// REV-407 CODEX-001: a framework name reaches this line from a wiring record, which only
+	// requires it to be non-empty -- a hand-written one can carry newlines or ANSI control
+	// sequences that would forge marks or break the row. Sanitise each name at the point of
+	// printing (an ordinary name is unchanged, so output stays byte-identical).
+	if len(entry.FrameworkTag) > 0 {
+		names := make([]string, len(entry.FrameworkTag))
+		for i, n := range entry.FrameworkTag {
+			names[i] = pathsafe.SanitizeControlChars(n)
+		}
+		execIcon += " [" + strings.Join(names, ", ") + "]"
+	}
+	// BUG-079: drift text marker when the manual result has drifted.
+	if entry.DriftDetected {
+		execIcon += " [drift]"
+	}
+	// ENH-253: filled / unknown prime-path not-recorded marker, after [drift] (Decision 3).
+	if entry.ManualStateMark != "" {
+		execIcon += " [" + entry.ManualStateMark + "]"
+	}
+	// BUG-245: the missing-file mark is the last thing on the EXECUTE cell (Decision 5).
+	execIcon += missingFileMark(entry.MissingFiles, entry.NameMissingFiles)
+	return execIcon
 }
 
 // pluralTestCases returns "1 test case" or "N test cases".

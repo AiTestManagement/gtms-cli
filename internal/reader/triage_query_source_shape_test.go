@@ -24,9 +24,12 @@ func TestSourceShape_ListTriageUsesBulkScanner(t *testing.T) {
 	require.NoError(t, err)
 	code := stripGoComments(t, "triage_query.go", string(src))
 
-	// Positive: ListTriage joins through the bulk scanner.
-	assert.Contains(t, code, "scanTerminalResults(",
-		"ListTriage must join listed records through the single bulk terminal-result scan")
+	// Positive: ListTriage joins through a single bulk scanner. ENH-257 Decision 11
+	// compares each listed note with the result of its OWN run, so the no-run
+	// comparison basis is the single bulk no-run scan (noRunOverlay); run notes are
+	// compared via the per-run execution-record cache, not a per-record results scan.
+	assert.Contains(t, code, "noRunOverlay(",
+		"ListTriage must join listed records through the single bulk no-run terminal-result scan")
 
 	// Negative: it must not scan per-TC. Isolate the ListTriage function body so
 	// ShowTriage's legitimate single-TC scan does not mask a regression here.

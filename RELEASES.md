@@ -8,6 +8,38 @@ install instructions are in `README.md`.
 
 ---
 
+## v0.4.2
+
+Runs. Name a run when you execute, read it back later, and compare two runs side by side. GTMS also records who or what ran each test, and can record results from a JUnit XML file.
+
+**Changes**
+
+- `--run <name>` on `gtms execute` and `gtms prime` names a run. `gtms status --run <name>` reads it back, and `--no-run` reads the results recorded with no run name.
+- `gtms compare <run-a> <run-b>` lines up two runs and shows where they differ (`--all` shows every pair), with what ran each side and, when known, who. A new starter skill, `gtms-compare`, builds a side-by-side page from it.
+- `gtms import <file> --framework <name> --run <name>` records results from a JUnit XML file, for test cases that are already linked to a test.
+- `gtms show <tc-id>` prints a test case spec; `--path` gives its file and `--json` its fields.
+- `gtms status` labels each result by its source: `[manual]`, `[agent]` or the framework. `gtms status` and `gtms map` can filter with `--framework agent` or `--framework manual`. The execution record identifies who ran the test, the commit, and the version of the spec or the test file, when known.
+- A recorded manual result keeps a copy of its result file as evidence. The read views tell a filled-in result from a recorded one, and mark a result whose spec changed afterwards. `gtms prime <tc-id> --env <name>` stamps the environment, which `gtms execute` records.
+- Triage notes are kept per run: `gtms triage <tc-id> --run <name> --value <value>` writes one, and `gtms triage --list --run <name>` or `gtms triage --list --no-run` lists them.
+- `gtms init` records the project's preset, so a bare `gtms init --force` refreshes it. `--force` and `--demo` merge `gtms.config` instead of replacing it.
+- A manual result file with invalid steps or evidence fields is refused before an execute task is created. On a bats or playwright project, `gtms create` and `gtms status` suggest automating a test case that is not yet linked or primed. Fixed: crashes reading YAML merge keys, and cycles in a manual result file; a BATS test read as a skip because of a word in its title.
+
+**Upgrading**
+
+- Run `gtms init --force` to refresh the starter skills and the scaffolded scripts, then copy a refreshed skill again if you installed it into your agent's own skills folder. For a file the refresh can upgrade, GTMS keeps your edits and puts the shipped version beside it as a `.gtms-new` file; for BATS, apply the classifier's changes before the runner's.
+- Scripts and CI: a single `gtms execute <tc-id>` now exits non-zero when the test fails or errors, and the `Next:` hints of `status`, `gaps` and `map` have moved to standard error. JSON has new keys.
+- Changed meanings: `--framework manual` no longer includes results an agent recorded (use `--framework agent`), and a script framework no longer shows manual results. In the plain `status` and `gaps` summaries `manual_recorded` counts only results confirmed as recorded, and `manual_coverage` has new values. `git_dirty` no longer counts changes in the folders GTMS writes its results and records into; an uncommitted link record still counts.
+- Custom adapters: on execute GTMS now owns `run`, `completed`, `environment` and `executed_by` in the result contract, and on prime `run` and `environment`; write `executed_at` for when a test ran. Rename any framework called `agent`, and any execute adapter called `import-junit`, before upgrading.
+- Commit each new `*.manual-result.yaml` copy under `gtms/execution/` with its execution record, and edit a stamped result file in place so that it keeps its run and environment. The committed execution record now names who ran the test: the first non-blank of `--executed-by`, `GTMS_EXECUTED_BY` and your git `user.name`, and no name when there is none. Do not use an older `gtms` on a project that holds the new triage notes.
+
+**Known limitations**
+
+- An import records no commit, no environment and no name for who ran the tests.
+- The by-run views (`--run`, `--no-run`) and `gtms compare` show neither the changed-spec mark nor whether a manual result is filled in or recorded, and one execution record GTMS cannot read stops them.
+- A passing BATS test whose title itself contains a space and then `# skip`, at its end or before another space, is still read as a skip.
+
+---
+
 ## v0.4.1
 
 Enhanced execution evidence, clearer refusals and stricter filesystem boundaries. Script-only wiring

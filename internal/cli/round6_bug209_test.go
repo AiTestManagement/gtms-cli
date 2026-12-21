@@ -103,7 +103,7 @@ func TestBUG209_StatusCommandScansOnceAndReportsOnce(t *testing.T) {
 
 	var err error
 	stderr := captureStderr(t, func() {
-		err = runStatusOverview(io.Discard, root, nil, true, "", false, false, "", map[string]string{})
+		err = runStatusOverview(io.Discard, root, nil, true, "", false, false, "", map[string]string{}, false)
 	})
 	require.Error(t, err)
 	assert.Equal(t, 1, count, "the overview must scan once")
